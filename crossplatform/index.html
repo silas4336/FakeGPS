@@ -128,7 +128,9 @@ async function refresh(){const s=await api('/api/status');$('#os').textContent=s
   lastPos=s.last?[s.last.lat,s.last.lon]:null;if(!routeStart)$('#s-start').textContent=lastPos?'最近設定的位置':'尚未設定（先設定一次位置）';
   if(run&&!s.simulating)endRun(run.elapsed()>=run.dur?'已抵達終點':'已停止');
   $('#b-conn').disabled=!s.device_connected||s.tunnel_up;
-  $('#hint').textContent=!s.device_connected?'⚠️ 插上 iPhone、解鎖、信任（Windows 需 Apple 裝置 app）':(s.tunnel_up?'✓ 可以設定位置了':'按上方連線（需系統管理員）');
+  const lost=!s.tunnel_up&&s.tunnel_lost;
+  $('#hint').textContent=!s.device_connected?'⚠️ 插上 iPhone、解鎖、信任（Windows 需 Apple 裝置 app）':(s.tunnel_up?'✓ 可以設定位置了':lost?`⚠️ 連線中斷了（結束碼 ${lost.code}）：${lost.hint}`:'按上方連線（需系統管理員）');
+  $('#hint').title=lost?(lost.detail||'（無輸出）'):'';
 }
 async function loadBM(){const {bookmarks,recents}=await api('/api/bookmarks');
   const mk=(arr,box,sec,del)=>{const b=$(box);if(!arr.length){$(sec).style.display='none';return;}$(sec).style.display='';b.innerHTML='';

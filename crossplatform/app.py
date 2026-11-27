@@ -8,6 +8,7 @@
   Windows: 用 run.bat（會自動以系統管理員身分重啟）
   macOS/Linux: sudo python3 app.py
 """
+import collections
 import json
 import os
 import platform
@@ -48,7 +49,7 @@ PMD3 = ([sys.executable, "__pmd3__"] if getattr(sys, "frozen", False)
         else [sys.executable, "-m", "pymobiledevice3"])
 
 # 執行期狀態
-_tunnel = {"proc": None, "host": None, "port": None, "step": None}
+_tunnel = {"proc": None, "host": None, "port": None, "step": None, "tail": None}
 _sim = {"proc": None, "err": None, "started": None, "duration": None}
 _last = {"lat": None, "lon": None}  # 最近一次送出的位置，路線的預設起點
 
@@ -255,6 +256,7 @@ def _tunnel_cmds(udid):
 
 
 TUNNEL_TIMEOUT = 30
+TUNNEL_TAIL = 30  # tunnel 建好後保留最後幾行輸出，中途斷線時顯示原因
 
 # (輸出關鍵字, 可行動的提示)；依序比對，第一個命中者勝
 _HINTS = [
@@ -274,10 +276,11 @@ def hint_for(output, fallback):
     return fallback
 
 
-def wait_for_rsd(proc, timeout):
+def wait_for_rsd(proc, timeout, tail=None):
     """在背景執行緒讀 stdout，主執行緒用 queue.get(timeout) 等，讓期限真的生效。
 
     回傳 (rsd 或 None, 讀到的所有行, 失敗原因 "timeout"/"exited"/None)。
+    tail（deque）：找到 rsd 之後的輸出照樣讀掉，最後幾行留在這裡；tunnel 中途斷掉時才查得到原因。
     """
     q, waiting = queue.Queue(), threading.Event()
     waiting.set()
@@ -287,6 +290,8 @@ def wait_for_rsd(proc, timeout):
             for line in proc.stdout:
                 if waiting.is_set():
                     q.put(line)
+                elif tail is not None:
+                    tail.append(line.rstrip())
         q.put(None)
 
     threading.Thread(target=pump, daemon=True).start()
@@ -336,8 +341,8 @@ def _start_tunnel():
         outputs, why = [], None
         for cmd in _tunnel_cmds(dev["udid"]):
             proc = subprocess.Popen(pmd3(*cmd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-            _tunnel["proc"], _tunnel["host"] = proc, None
-            rsd, lines, why = wait_for_rsd(proc, TUNNEL_TIMEOUT)
+            _tunnel["proc"], _tunnel["host"], _tunnel["tail"] = proc, None, collections.deque(maxlen=TUNNEL_TAIL)
+            rsd, lines, why = wait_for_rsd(proc, TUNNEL_TIMEOUT, _tunnel["tail"])
             if rsd:
                 break
             if proc_alive(proc):
@@ -432,6 +437,16 @@ def clear_location():
     return {"ok": True}
 
 
+def tunnel_lost():
+    """tunnel 建好過、之後子程序自己結束（拔線、手機鎖定、pymobiledevice3 當掉）：回傳結束碼和最後幾行輸出；否則 None。
+    原本這段輸出讀完就丟，畫面只會從「已連線」變回「未連線」，查不到為什麼斷"""
+    p = _tunnel["proc"]
+    if not _tunnel["host"] or p is None or p.poll() is None:
+        return None
+    detail = "\n".join(_tunnel["tail"] or [])
+    return {"code": p.returncode, "detail": detail, "hint": hint_for(detail, "USB 可能鬆了或手機鎖定了，請重新連線")}
+
+
 def status():
     tunnel_up = bool(proc_alive(_tunnel["proc"]) and _tunnel["host"])
     # tunnel 活著就代表裝置在，不必再偵測；否則用快取（最多 DEVICE_TTL 秒重偵測一次）
@@ -443,6 +458,7 @@ def status():
         "device_udid": dev["udid"] if dev else None,
         "devices": _dev["list"],
         "tunnel_up": tunnel_up,
+        "tunnel_lost": tunnel_lost(),
         "simulating": bool(proc_alive(_sim["proc"])),
         "step": _tunnel["step"],
         "last": _last if _last["lat"] is not None else None,

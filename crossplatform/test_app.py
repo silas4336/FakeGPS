@@ -92,6 +92,33 @@ class WaitForRsdTest(unittest.TestCase):
         p.wait()  # 收掉子程序（pipe 由 wait_for_rsd 的讀取執行緒關閉）
         self.assertEqual((rsd, why), (("fd00::1", "51234"), None))
 
+    def test_output_after_rsd_kept_in_tail_and_reported_when_tunnel_dies(self):
+        import collections
+        tail = collections.deque(maxlen=app.TUNNEL_TAIL)
+        p = py_proc("import time;print('fd00::1 51234',flush=True);time.sleep(0.5);"
+                    "print('ConnectionAbortedError: Device is not connected',flush=True);raise SystemExit(3)")
+        rsd, _, _ = app.wait_for_rsd(p, 5, tail)
+        saved = dict(app._tunnel)
+        try:
+            app._tunnel.update(proc=p, host=rsd[0], port=rsd[1], tail=tail)
+            self.assertIsNone(app.tunnel_lost())  # 還活著：不算中斷
+            p.wait()
+            for _ in range(50):  # 讀取執行緒讀到最後一行要一點時間
+                if tail:
+                    break
+                time.sleep(0.05)
+            lost = app.tunnel_lost()
+            self.assertEqual(lost["code"], 3)
+            self.assertIn("Device is not connected", lost["detail"])
+            self.assertTrue(lost["hint"])
+            with mock.patch.object(app, "detect_devices", return_value=[]):  # 不要真的去跑 usbmux list
+                st = app.status()
+            self.assertFalse(st["tunnel_up"])
+            self.assertEqual(st["tunnel_lost"]["code"], 3)
+        finally:
+            app._tunnel.clear()
+            app._tunnel.update(saved)
+
 
 class CurlJsonTest(unittest.TestCase):
     """OSRM／地名服務回 UTF-8（中文路名）；不能用系統預設編碼（繁中 Windows 是 cp950）解，
