@@ -49,7 +49,8 @@ PMD3 = ([sys.executable, "__pmd3__"] if getattr(sys, "frozen", False)
         else [sys.executable, "-m", "pymobiledevice3"])
 
 # 執行期狀態
-_tunnel = {"proc": None, "host": None, "port": None, "step": None, "tail": None}
+_tunnel = {"proc": None, "host": None, "port": None, "step": None, "tail": None, "mounted": False}
+MAX_BODY = 64 * 1024  # POST body 上限（書籤／路線都很小）
 _sim = {"proc": None, "err": None, "started": None, "duration": None}
 _last = {"lat": None, "lon": None}  # 最近一次送出的位置，路線的預設起點
 
@@ -88,6 +89,12 @@ def device(fresh=False):
         _dev.update(list=detect_devices(), at=time.monotonic())
     devs = _dev["list"]
     return next((d for d in devs if d["udid"] == _dev["udid"]), devs[0] if devs else None)
+
+
+def tunnel_ready():
+    """tunnel 活著而且 DDI 掛好了才算可設位置。只看 tunnel 的話，掛載失敗時畫面會顯示已連線、
+    連線鈕被停用，使用者沒辦法照提示「再按一次連線重試」"""
+    return bool(proc_alive(_tunnel["proc"]) and _tunnel["host"] and _tunnel["mounted"])
 
 
 def select_device(udid):
@@ -341,7 +348,7 @@ def _start_tunnel():
         outputs, why = [], None
         for cmd in _tunnel_cmds(dev["udid"]):
             proc = subprocess.Popen(pmd3(*cmd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-            _tunnel["proc"], _tunnel["host"], _tunnel["tail"] = proc, None, collections.deque(maxlen=TUNNEL_TAIL)
+            _tunnel.update(proc=proc, host=None, mounted=False, tail=collections.deque(maxlen=TUNNEL_TAIL))
             rsd, lines, why = wait_for_rsd(proc, TUNNEL_TIMEOUT, _tunnel["tail"])
             if rsd:
                 break
@@ -359,18 +366,18 @@ def _start_tunnel():
             return _fail("tunnel", msg, out)
         _tunnel["host"], _tunnel["port"], _tunnel["dev"] = *rsd, dev
 
-    _tunnel["step"] = "mount"
+    _tunnel["step"], _tunnel["mounted"] = "mount", False
     rc, out, err = run(_device_cmds(_tunnel["host"], _tunnel["port"])["mount"][len(pmd3()):])
     if rc != 0:
         detail = (out + err).strip()
         return _fail("mount", "tunnel 已建立，但掛載開發者映像（DDI）失敗：" + hint_for(
             detail, "確認開發者模式已開啟、手機已解鎖；可再按一次連線重試"), detail)
-    _tunnel["step"] = None
+    _tunnel["step"], _tunnel["mounted"] = None, True
     return {"ok": True, "rsd": f'{_tunnel["host"]} {_tunnel["port"]}'}
 
 
 def set_location(lat, lon):
-    if not (proc_alive(_tunnel["proc"]) and _tunnel["host"]):
+    if not tunnel_ready():
         return {"ok": False, "error": "請先連線手機"}
     stop_sim()
     proc = _spawn_sim(_device_cmds(_tunnel["host"], _tunnel["port"], lat=lat, lon=lon)["set"])
@@ -397,7 +404,7 @@ def _sim_error():
 
 
 def play_route(coords, mps):
-    if not (proc_alive(_tunnel["proc"]) and _tunnel["host"]):
+    if not tunnel_ready():
         return {"ok": False, "error": "請先連線手機"}
     pts, total, truncated = gpx_points(coords, mps)
     ROUTE_GPX.write_text(make_gpx(coords, mps, pts=pts), encoding="utf-8")
@@ -448,7 +455,7 @@ def tunnel_lost():
 
 
 def status():
-    tunnel_up = bool(proc_alive(_tunnel["proc"]) and _tunnel["host"])
+    tunnel_up = tunnel_ready()
     # tunnel 活著就代表裝置在，不必再偵測；否則用快取（最多 DEVICE_TTL 秒重偵測一次）
     dev = _tunnel.get("dev") if tunnel_up else device()
     return {
@@ -503,7 +510,14 @@ class H(BaseHTTPRequestHandler):
         port = self.server.server_address[1]
         allowed = {f"127.0.0.1:{port}", f"localhost:{port}"}
         origin = self.headers.get("Origin")
-        if self.headers.get("Host") in allowed and (origin is None or urllib.parse.urlparse(origin).netloc in allowed):
+        host_ok = (self.headers.get("Host") or "").lower() in allowed
+        if origin is None:
+            # 瀏覽器的 fetch POST 一定帶 Origin；沒帶的 POST 只接受瀏覽器標明同源的
+            origin_ok = self.command != "POST" or self.headers.get("Sec-Fetch-Site") == "same-origin"
+        else:
+            o = urllib.parse.urlparse(origin.lower())
+            origin_ok = o.scheme == "http" and o.netloc in allowed
+        if host_ok and origin_ok:
             return True
         self._send(403, {"ok": False, "error": "forbidden"})
         return False
@@ -518,8 +532,15 @@ class H(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def _body(self):
-        n = int(self.headers.get("Content-Length", 0))
+    def _body_size(self):
+        """Content-Length 不合法（非數字、負數、超過上限）回 None"""
+        try:
+            n = int(self.headers.get("Content-Length", 0))
+        except ValueError:
+            return None
+        return n if 0 <= n <= MAX_BODY else None
+
+    def _body(self, n):
         return json.loads(self.rfile.read(n).decode()) if n else {}
 
     def do_GET(self):
@@ -541,8 +562,12 @@ class H(BaseHTTPRequestHandler):
         if not self._local_only():
             return None
         u = urllib.parse.urlparse(self.path)
+        n = self._body_size()
+        if n is None:
+            self.close_connection = True  # body 沒讀，不能沿用這條連線
+            return self._send(400, {"ok": False, "error": "bad request body"})
         try:
-            b = self._body()
+            b = self._body(n)
             if u.path == "/api/start":
                 return self._send(200, start_tunnel())
             if u.path == "/api/select":

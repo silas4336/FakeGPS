@@ -129,7 +129,7 @@ async function refresh(){const s=await api('/api/status');$('#os').textContent=s
   if(run&&!s.simulating)endRun(run.elapsed()>=run.dur?'已抵達終點':'已停止');
   $('#b-conn').disabled=!s.device_connected||s.tunnel_up;
   const lost=!s.tunnel_up&&s.tunnel_lost;
-  $('#hint').textContent=!s.device_connected?'⚠️ 插上 iPhone、解鎖、信任（Windows 需 Apple 裝置 app）':(s.tunnel_up?'✓ 可以設定位置了':lost?`⚠️ 連線中斷了（結束碼 ${lost.code}）：${lost.hint}`:'按上方連線（需系統管理員）');
+  $('#hint').textContent=lost?`⚠️ 連線中斷了（結束碼 ${lost.code}）：${lost.hint}`:!s.device_connected?'⚠️ 插上 iPhone、解鎖、信任（Windows 需 Apple 裝置 app）':(s.tunnel_up?'✓ 可以設定位置了':'按上方連線（需系統管理員）');
   $('#hint').title=lost?(lost.detail||'（無輸出）'):'';
 }
 async function loadBM(){const {bookmarks,recents}=await api('/api/bookmarks');
@@ -157,7 +157,7 @@ $('#q').addEventListener('input',()=>{clearTimeout(tmr);tmr=setTimeout(doSearch,
 function cur(){const a=parseFloat($('#lat').value),b=parseFloat($('#lon').value);if(isNaN(a)||isNaN(b))return null;if(a<-90||a>90||b<-180||b>180)return 'range';return[a,b];}
 $('#b-set').onclick=async()=>{const p=cur();if(!p){toast('請先選地點或輸入座標',false);return;}if(p==='range'){toast('座標超出範圍',false);return;}
   const r=await api('/api/set',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({lat:p[0],lon:p[1],label:pickedLabel||(p[0]+','+p[1])})});toast(r.ok?'已送出位置（請在手機地圖確認）':('失敗：'+(r.error||'')),r.ok);refresh();loadBM();};
-$('#b-clear').onclick=async()=>{const r=await api('/api/clear',{method:'POST'});toast('已清除，恢復真實 GPS');refresh();};
+$('#b-clear').onclick=async()=>{const r=await api('/api/clear',{method:'POST'});toast(r.ok?'已清除，恢復真實 GPS':(r.error||'清除失敗'),r.ok);refresh();};
 $('#b-star').onclick=async()=>{const p=cur();if(!p||p==='range'){toast('請先選一個地點',false);return;}const name=prompt('書籤名稱：',pickedLabel||'');if(!name)return;
   await api('/api/bookmarks/add',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,lat:p[0],lon:p[1]})});toast('已加書籤：'+name);loadBM();};
 document.querySelectorAll('#speed button').forEach(b=>b.onclick=()=>{speed=b.dataset.m;document.querySelectorAll('#speed button').forEach(x=>x.classList.toggle('sel',x===b));});

@@ -151,7 +151,7 @@ class StartTunnelWithFakeTest(unittest.TestCase):
         if app.proc_alive(app._tunnel["proc"]):
             app._tunnel["proc"].kill()
             app._tunnel["proc"].wait()
-        app._tunnel.update(proc=None, host=None, port=None, step=None)
+        app._tunnel.update(proc=None, host=None, port=None, step=None, mounted=False)
 
     def test_ok_runs_mount(self):
         r = app.start_tunnel()
@@ -174,6 +174,22 @@ class StartTunnelWithFakeTest(unittest.TestCase):
         self.assertTrue(r["ok"])
         tunnels = [c.args[0][3] for c in po.call_args_list if "start-tunnel" in c.args[0]]
         self.assertEqual(tunnels, ["lockdown", "remote"])
+
+    def test_mount_failure_is_not_connected_and_retry_reuses_tunnel(self):
+        with mock.patch.dict(os.environ, {"FAKE_MOUNT": "fail"}):
+            r = app.start_tunnel()
+        self.assertEqual(r["step"], "mount")
+        proc = app._tunnel["proc"]
+        self.assertTrue(app.proc_alive(proc))  # tunnel 本身是好的
+        self.assertFalse(app.tunnel_ready())
+        with mock.patch.object(app, "detect_devices", return_value=[]):
+            self.assertFalse(app.status()["tunnel_up"])  # 畫面不能顯示已連線，連線鈕要能再按
+        self.assertEqual(app.set_location(LAT0, LON0), {"ok": False, "error": "請先連線手機"})
+        self.assertFalse(app.play_route([(LAT0, LON0), (LAT1, LON0)], 1.4)["ok"])
+        r = app.start_tunnel()  # 再按一次：沿用同一條 tunnel，只重掛 DDI
+        self.assertTrue(r["ok"])
+        self.assertIs(app._tunnel["proc"], proc)
+        self.assertTrue(app.tunnel_ready())
 
     def test_hang_times_out(self):
         with mock.patch.dict(os.environ, {"FAKE_TUNNEL": "hang"}), mock.patch.object(app, "TUNNEL_TIMEOUT", 2):
@@ -227,7 +243,7 @@ class MovementWithFakeTest(unittest.TestCase):
         if app.proc_alive(app._tunnel["proc"]):
             app._tunnel["proc"].kill()
             app._tunnel["proc"].wait()
-        app._tunnel.update(proc=None, host=None, port=None, step=None)
+        app._tunnel.update(proc=None, host=None, port=None, step=None, mounted=False)
         app._last.update(lat=None, lon=None)
 
     def post(self, path, body=None):
@@ -235,7 +251,8 @@ class MovementWithFakeTest(unittest.TestCase):
         import urllib.request
         req = urllib.request.Request(f"http://127.0.0.1:{self.srv.server_port}{path}",
                                      data=json.dumps(body or {}).encode(),
-                                     headers={"Content-Type": "application/json"})
+                                     headers={"Content-Type": "application/json",
+                                              "Origin": f"http://127.0.0.1:{self.srv.server_port}"})
         return json.load(urllib.request.urlopen(req))
 
     def test_nudge_set_skips_recents(self):
@@ -302,7 +319,7 @@ class MultiDeviceTest(unittest.TestCase):
         if app.proc_alive(app._tunnel["proc"]):
             app._tunnel["proc"].kill()
             app._tunnel["proc"].wait()
-        app._tunnel.update(proc=None, host=None, port=None, step=None, dev=None)
+        app._tunnel.update(proc=None, host=None, port=None, step=None, dev=None, mounted=False)
         self.setUp()
 
     def test_lists_all_and_selected_one_is_used_for_tunnel(self):
@@ -380,7 +397,7 @@ class CoordTest(unittest.TestCase):
 
 class ClearLocationTest(unittest.TestCase):
     def tearDown(self):
-        app._tunnel.update(proc=None, host=None, port=None, step=None)
+        app._tunnel.update(proc=None, host=None, port=None, step=None, mounted=False)
 
     def test_without_tunnel_is_noop_ok(self):
         with mock.patch.object(app, "run") as run:
@@ -453,6 +470,47 @@ class LocalOnlyHttpTest(unittest.TestCase):
         finally:
             c.close()
 
+    def same_origin(self):
+        return {"Origin": f"http://127.0.0.1:{self.srv.server_port}"}
+
+    def test_post_without_origin_rejected(self):
+        st, _ = self.req("POST", "/api/bookmarks/add", None, {"name": "無來源", "lat": 1, "lon": 1})
+        self.assertEqual(st, 403)
+        self.assertNotIn("無來源", [b["name"] for b in app.jload(app.BOOKMARKS)])
+
+    def test_post_without_origin_but_same_origin_fetch_allowed(self):
+        st, r = self.req("POST", "/api/bookmarks/add", {"Sec-Fetch-Site": "same-origin"},
+                         {"name": "同源", "lat": 1, "lon": 1})
+        self.assertEqual((st, r), (200, {"ok": True}))
+
+    def test_get_page_without_origin_allowed(self):
+        st, _ = self.req("GET", "/api/bookmarks")
+        self.assertEqual(st, 200)
+
+    def test_host_and_origin_case_insensitive(self):
+        port = self.srv.server_port
+        st, _ = self.req("POST", "/api/bookmarks/add", {"Host": f"LocalHost:{port}", "Origin": f"HTTP://LOCALHOST:{port}"},
+                         {"name": "大寫", "lat": 1, "lon": 1})
+        self.assertEqual(st, 200)
+
+    def test_non_http_origin_rejected(self):
+        st, _ = self.req("POST", "/api/bookmarks/add", {"Origin": f"https://127.0.0.1:{self.srv.server_port}"},
+                         {"name": "y", "lat": 1, "lon": 1})
+        self.assertEqual(st, 403)
+
+    def test_bad_content_length_rejected(self):
+        import http.client
+        for n in ("-1", str(app.MAX_BODY + 1), "abc"):
+            c = http.client.HTTPConnection("127.0.0.1", self.srv.server_port, timeout=10)
+            try:
+                c.putrequest("POST", "/api/bookmarks/add")
+                c.putheader("Origin", f"http://127.0.0.1:{self.srv.server_port}")
+                c.putheader("Content-Length", n)
+                c.endheaders()
+                self.assertEqual(c.getresponse().status, 400, n)
+            finally:
+                c.close()
+
     def test_same_origin_post_allowed(self):
         port = self.srv.server_port
         st, r = self.req("POST", "/api/bookmarks/add", {"Origin": f"http://127.0.0.1:{port}"},
@@ -470,7 +528,7 @@ class LocalOnlyHttpTest(unittest.TestCase):
         self.assertEqual(st, 403)
 
     def test_bad_coordinates_return_error_not_saved(self):
-        st, r = self.req("POST", "/api/bookmarks/add", None, {"name": "壞", "lat": "abc", "lon": 1})
+        st, r = self.req("POST", "/api/bookmarks/add", self.same_origin(), {"name": "壞", "lat": "abc", "lon": 1})
         self.assertEqual(st, 200)
         self.assertFalse(r["ok"])
         self.assertNotIn("壞", [b["name"] for b in app.jload(app.BOOKMARKS)])
