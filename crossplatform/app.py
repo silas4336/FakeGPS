@@ -9,6 +9,7 @@
   macOS/Linux: sudo python3 app.py
 """
 import collections
+import hashlib
 import json
 import os
 import platform
@@ -351,6 +352,9 @@ def _start_tunnel():
         return _fail("detect", "未偵測到 iPhone（請插上 USB、解鎖、信任；Windows 需安裝 Apple 裝置 app）")
 
     if not (proc_alive(_tunnel["proc"]) and _tunnel["host"]):
+        # 舊 tunnel 斷了（拔線、鎖定）才會走到這裡：還掛著的模擬程序綁的是舊的 RSD 位址，已經送不到手機，
+        # 不收掉的話畫面會一直顯示「模擬中」，下次 stop 也只是收一支早就沒用的程序
+        stop_sim()
         _tunnel["step"] = "tunnel"
         outputs, why = [], None
         for cmd in _tunnel_cmds(dev["udid"]):
@@ -485,15 +489,18 @@ def shutdown():
     """關伺服器時收掉子程序。原本 Ctrl+C 後 tunnel（佔著 TUN 介面）和模擬程序都還在背景跑，
     下次開程式連線會撞到舊的 tunnel，只能去工作管理員砍。
     設定 restore_on_exit 開著（預設）時，先趁 tunnel 還在清掉模擬位置；不然關程式後手機會一直停在假位置。
-    回傳清除結果（沒清就是 None），清除失敗只印出來，照樣把子程序收掉。"""
+    回傳清除結果（沒清就是 None），清除失敗只印出來，照樣把子程序收掉；tunnel 已經斷了就不送清除，直接回報失敗。"""
     restored = None
     with _sim_lock:
-        if load_settings()["restore_on_exit"] and _tunnel["host"]:
+        restore = load_settings()["restore_on_exit"] and _tunnel["host"]
+        if restore and proc_alive(_tunnel["proc"]):
             restored = _clear_location()
-            if not restored["ok"]:
-                print("關閉時恢復真實位置失敗：" + restored["error"])
         else:
             stop_sim()
+            if restore:  # tunnel 已經斷了：清除指令送不到手機，照樣跑只會等 run() 逾時（最多 90 秒）才失敗
+                restored = {"ok": False, "error": "tunnel 已中斷，沒辦法恢復真實位置：重新連線後按清除，或重開手機的定位 app"}
+        if restored and not restored["ok"]:
+            print("關閉時恢復真實位置失敗：" + restored["error"])
     p = _tunnel["proc"]
     if proc_alive(p):
         p.terminate()
@@ -527,13 +534,47 @@ def status():
 
 
 # ───────── bookmarks/recents ─────────
-def jload(path):
-    """書籤／最近使用是清單；檔案壞掉或被改成別的型別（例如 {}）都當成空的，不讓後面的迴圈出錯"""
+def _num(v, lim):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and -lim <= v <= lim  # NaN 比較永遠 False，也會被擋
+
+
+def _valid_item(x):
+    """書籤／最近使用的一筆：名稱是字串、座標是範圍內的數字。手改壞的項目（"25" 字串、NaN）原本會原樣回給網頁，
+    最近使用裡有一筆壞的，之後每次 /api/set 去重時都 TypeError，位置明明設好了卻回報失敗"""
+    return (isinstance(x, dict) and isinstance(x.get("name"), str)
+            and _num(x.get("lat"), 90) and _num(x.get("lon"), 180))
+
+
+def _backup_corrupt(path, raw):
+    """讀不懂的檔案先留一份 <檔名>.corrupt-<內容雜湊>，再讓後面的存檔覆蓋原檔。
+    原本壞檔被當成空清單，下一次加書籤就把整份蓋掉、救不回來。同樣內容只備份一次（網頁每次載入都會讀）"""
+    if not raw.strip():
+        return
+    bak = path.with_name(f"{path.name}.corrupt-{hashlib.sha1(raw).hexdigest()[:8]}")
     try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        if not bak.exists():
+            bak.write_bytes(raw)
+    except OSError as e:
+        print(f"備份讀不懂的 {path.name} 失敗：{e}")
+
+
+def jload(path):
+    """書籤／最近使用是清單；檔案壞掉或被改成別的型別（例如 {}）都當成空的，不讓後面的迴圈出錯。
+    記事本存檔會加 BOM，照樣讀得懂；讀不懂的檔案先備份再當成空的"""
+    path = Path(path)
+    try:
+        raw = path.read_bytes()
+    except OSError:
         return []
-    return [x for x in data if isinstance(x, dict) and "name" in x and "lat" in x and "lon" in x] if isinstance(data, list) else []
+    try:
+        data = json.loads(raw.decode("utf-8-sig"))
+    except ValueError:  # 含 UnicodeDecodeError
+        _backup_corrupt(path, raw)
+        return []
+    if not isinstance(data, list):
+        _backup_corrupt(path, raw)
+        return []
+    return [x for x in data if _valid_item(x)]
 
 
 def jsave(path, data):
@@ -551,7 +592,7 @@ def jsave(path, data):
 def load_settings():
     """讀設定；檔案不在、壞掉、型別不對的項目都用預設值（只認布林，"false" 字串不算關掉）"""
     try:
-        data = json.loads(Path(SETTINGS).read_text(encoding="utf-8"))
+        data = json.loads(Path(SETTINGS).read_text(encoding="utf-8-sig"))  # 記事本存的 BOM 也要讀得懂
     except (OSError, ValueError):
         data = {}
     if not isinstance(data, dict):

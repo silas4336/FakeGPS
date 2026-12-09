@@ -746,3 +746,360 @@ class SimLifecycleWithFakeTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ───────── tunnel 斷線狀態機（假 pymobiledevice3，不接 iPhone）─────────
+@mock.patch.dict(os.environ, {"PYTHONPATH": FAKE})
+class TunnelDropStateMachineTest(unittest.TestCase):
+    """已連線 → tunnel 子程序自己結束（拔線／鎖定）→ 中斷狀態 → 重新連線 → 已連線。"""
+
+    def setUp(self):
+        import tempfile
+        self.patches = [mock.patch.object(app, "ROUTE_GPX", Path(tempfile.mkdtemp()) / "route.gpx")]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        import contextlib
+        import io
+        with mock.patch.dict(os.environ, {"PYTHONPATH": FAKE}), contextlib.redirect_stdout(io.StringIO()):
+            app.shutdown()  # 斷線後關閉會印「恢復真實位置失敗」，那是預期行為（另有測試檢查）
+        for p in self.patches:
+            p.stop()
+        app._last.update(lat=None, lon=None)
+        app._dev["udid"] = None
+        app.SETTINGS.unlink(missing_ok=True)
+
+    def status(self):
+        with mock.patch.object(app, "detect_devices", return_value=[]):  # 不要每次都去跑 usbmux list
+            return app.status()
+
+    def drop_tunnel(self):
+        p = app._tunnel["proc"]
+        p.kill()
+        p.wait()
+        return p
+
+    def test_connected_then_dropped_state(self):
+        self.assertTrue(app.start_tunnel()["ok"])
+        st = self.status()
+        self.assertTrue(st["tunnel_up"])
+        self.assertIsNone(st["tunnel_lost"])
+        self.assertIsNone(st["step"])
+        self.drop_tunnel()
+        st = self.status()
+        self.assertFalse(st["tunnel_up"])
+        self.assertIsNotNone(st["tunnel_lost"])
+        self.assertIsNotNone(st["tunnel_lost"]["code"])
+        self.assertTrue(st["tunnel_lost"]["hint"])
+        self.assertIsNone(st["step"])
+        # 斷線後所有會動手機的操作都要擋下，不能拿舊的 RSD 去跑
+        self.assertEqual(app.set_location(LAT0, LON0), {"ok": False, "error": "請先連線手機"})
+        self.assertEqual(app.play_route([(LAT0, LON0), (LAT1, LON0)], 1.4), {"ok": False, "error": "請先連線手機"})
+        self.assertFalse(app.tunnel_ready())
+
+    def test_reconnect_after_drop_builds_new_tunnel_and_clears_lost(self):
+        self.assertTrue(app.start_tunnel()["ok"])
+        old = self.drop_tunnel()
+        with mock.patch.object(app.subprocess, "Popen", wraps=app.subprocess.Popen) as po:
+            self.assertTrue(app.start_tunnel()["ok"])
+        self.assertTrue(any("start-tunnel" in c.args[0] for c in po.call_args_list))  # 不是沿用死掉的 tunnel
+        self.assertIsNot(app._tunnel["proc"], old)
+        st = self.status()
+        self.assertTrue(st["tunnel_up"])
+        self.assertIsNone(st["tunnel_lost"])
+        self.assertTrue(app.set_location(LAT0, LON0)["ok"])
+
+    def test_reconnect_stops_sim_bound_to_old_tunnel(self):
+        self.assertTrue(app.start_tunnel()["ok"])
+        self.assertTrue(app.set_location(LAT0, LON0)["ok"])
+        stale = app._sim["proc"]
+        self.drop_tunnel()
+        self.assertTrue(self.status()["simulating"])  # 舊的模擬程序還在跑，但已經送不到手機
+        self.assertTrue(app.start_tunnel()["ok"])
+        self.assertIsNotNone(stale.poll())  # 重連時收掉
+        self.assertIsNone(app._sim["proc"])
+        self.assertFalse(self.status()["simulating"])
+
+    def test_mount_failure_then_tunnel_drop_rebuilds_tunnel(self):
+        with mock.patch.dict(os.environ, {"FAKE_MOUNT": "fail"}):
+            self.assertEqual(app.start_tunnel()["step"], "mount")
+        old = self.drop_tunnel()
+        self.assertTrue(app.start_tunnel()["ok"])
+        self.assertIsNot(app._tunnel["proc"], old)
+        self.assertTrue(app.tunnel_ready())
+
+    def test_select_device_blocked_while_connected_allowed_after_drop(self):
+        with mock.patch.dict(os.environ, {"FAKE_DEVICES": "2"}):
+            self.assertTrue(app.start_tunnel()["ok"])
+            self.assertFalse(app.select_device("0000FAKE-2")["ok"])
+            self.drop_tunnel()
+            self.assertEqual(app.select_device("0000FAKE-2"), {"ok": True})
+            self.assertTrue(app.start_tunnel()["ok"])
+        self.assertEqual(app._tunnel["dev"]["udid"], "0000FAKE-2")
+
+    def test_failed_reconnect_after_drop_reports_tunnel_step(self):
+        self.assertTrue(app.start_tunnel()["ok"])
+        self.drop_tunnel()
+        with mock.patch.dict(os.environ, {"FAKE_TUNNEL": "fail"}):
+            r = app.start_tunnel()
+        self.assertEqual(r["step"], "tunnel")
+        self.assertIn("開發者模式", r["error"])
+        self.assertFalse(self.status()["tunnel_up"])
+        self.assertFalse(app._tunnel_lock.locked())
+
+    def test_device_unplugged_on_reconnect_is_detect_failure(self):
+        self.assertTrue(app.start_tunnel()["ok"])
+        self.drop_tunnel()
+        with mock.patch.object(app, "detect_devices", return_value=[]):
+            r = app.start_tunnel()
+        self.assertEqual(r["step"], "detect")
+        self.assertIn("未偵測到", r["error"])
+
+    def test_shutdown_after_drop_does_not_wait_on_clear(self):
+        self.assertTrue(app.start_tunnel()["ok"])
+        self.assertTrue(app.set_location(LAT0, LON0)["ok"])
+        sim = app._sim["proc"]
+        self.drop_tunnel()
+        import contextlib
+        import io
+        out = io.StringIO()
+        with mock.patch.object(app, "run") as run, contextlib.redirect_stdout(out):
+            r = app.shutdown()
+        run.assert_not_called()  # 死掉的 tunnel 送不出清除，不能去等 90 秒逾時
+        self.assertFalse(r["ok"])
+        self.assertIn("tunnel 已中斷", r["error"])
+        self.assertIn("關閉時恢復真實位置失敗", out.getvalue())
+        self.assertIsNotNone(sim.poll())
+        self.assertIsNone(app._tunnel["proc"])
+        self.assertIsNone(self.status()["tunnel_lost"])  # 關掉後不再顯示中斷
+
+    def test_shutdown_after_drop_with_restore_off_is_silent(self):
+        app.save_settings({"restore_on_exit": False})
+        self.assertTrue(app.start_tunnel()["ok"])
+        self.drop_tunnel()
+        with mock.patch.object(app, "run") as run:
+            self.assertIsNone(app.shutdown())
+        run.assert_not_called()
+
+
+# ───────── 本機 API 的 Origin／Host 邊界（CSRF、DNS rebinding）─────────
+class OriginBoundaryHttpTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import tempfile
+        import threading
+        from http.server import ThreadingHTTPServer
+        cls.tmp = Path(tempfile.mkdtemp())
+        cls.patches = [mock.patch.object(app, "BOOKMARKS", cls.tmp / "b.json"),
+                       mock.patch.object(app, "RECENTS", cls.tmp / "r.json")]
+        for p in cls.patches:
+            p.start()
+        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), app.H)
+        cls.port = cls.srv.server_address[1]
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+        cls.srv.server_close()
+        for p in cls.patches:
+            p.stop()
+
+    def raw(self, method, path, headers, body=None, skip_host=False):
+        """直接控制每個標頭（包含 Host 本身）；回傳 (狀態碼, 標頭 dict, 內容)"""
+        import http.client
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            c.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
+            if not skip_host and "Host" not in headers:
+                c.putheader("Host", f"127.0.0.1:{self.port}")
+            for k, v in headers.items():
+                c.putheader(k, v)
+            data = body.encode() if body is not None else b""
+            if method == "POST":
+                c.putheader("Content-Type", "application/json")
+                c.putheader("Content-Length", str(len(data)))
+            c.endheaders(data if method == "POST" else None)
+            r = c.getresponse()
+            return r.status, {k.lower(): v for k, v in r.getheaders()}, r.read()
+        finally:
+            c.close()
+
+    def post_bookmark(self, headers, name):
+        import json
+        return self.raw("POST", "/api/bookmarks/add", headers, json.dumps({"name": name, "lat": 1, "lon": 2}))
+
+    def names(self):
+        return [b["name"] for b in app.jload(app.BOOKMARKS)]
+
+    def test_lookalike_origins_rejected(self):
+        p = self.port
+        for origin in ("null", f"http://127.0.0.1:{p}.evil.example", f"http://127.0.0.1:{p + 1}", f"http://localhost:{p + 1}",
+                       f"https://127.0.0.1:{p}", f"http://evil@127.0.0.1:{p}", f"http://127.0.0.1", f"http://[::1]:{p}",
+                       f"ws://127.0.0.1:{p}", f"file://127.0.0.1:{p}", "", f"http://0.0.0.0:{p}", f"http://127.0.0.2:{p}"):
+            with self.subTest(origin=origin):
+                st, _, _ = self.post_bookmark({"Origin": origin}, "壞來源")
+                self.assertEqual(st, 403)
+        self.assertNotIn("壞來源", self.names())
+
+    def test_bad_host_rejected_even_from_same_origin(self):
+        p = self.port
+        for host in (f"evil.example:{p}", "127.0.0.1", f"127.0.0.1:{p + 1}", f"[::1]:{p}", f"127.0.0.1:{p}.evil.example",
+                     f"0.0.0.0:{p}", ""):
+            with self.subTest(host=host):
+                st, _, _ = self.post_bookmark({"Host": host, "Origin": f"http://127.0.0.1:{p}"}, "壞主機")
+                self.assertEqual(st, 403)
+                st, _, _ = self.raw("GET", "/api/status", {"Host": host})
+                self.assertEqual(st, 403)
+        st, _, _ = self.raw("GET", "/api/status", {}, skip_host=True)  # 完全沒帶 Host
+        self.assertEqual(st, 403)
+        self.assertNotIn("壞主機", self.names())
+
+    def test_cross_site_get_cannot_read_private_data(self):
+        app.jsave(app.BOOKMARKS, [{"name": "私人地點", "lat": 1, "lon": 2}])
+        for path in ("/api/bookmarks", "/api/settings", "/"):
+            with self.subTest(path=path):
+                st, _, body = self.raw("GET", path, {"Origin": "https://evil.example"})
+                self.assertEqual(st, 403)
+                self.assertNotIn("私人地點".encode(), body)
+
+    def test_post_without_origin_needs_same_origin_fetch_metadata(self):
+        for site in ("cross-site", "same-site", "none", "SAME-ORIGIN", ""):
+            with self.subTest(site=site):
+                st, _, _ = self.post_bookmark({"Sec-Fetch-Site": site}, "沒來源")
+                self.assertEqual(st, 403)
+        self.assertNotIn("沒來源", self.names())
+
+    def test_no_cors_headers_and_preflight_not_granted(self):
+        # 不能回 Access-Control-Allow-*：允許了等於讓任何網站讀 /api/status
+        st, h, _ = self.raw("GET", "/api/status", {"Origin": f"http://127.0.0.1:{self.port}"})
+        self.assertEqual(st, 200)
+        self.assertFalse([k for k in h if k.startswith("access-control-")])
+        st, h, _ = self.raw("OPTIONS", "/api/bookmarks/add", {"Origin": "https://evil.example",
+                                                             "Access-Control-Request-Method": "POST"})
+        self.assertNotEqual(st, 200)
+        self.assertFalse([k for k in h if k.startswith("access-control-")])
+        st, h, _ = self.raw("GET", "/api/status", {"Origin": "https://evil.example"})
+        self.assertFalse([k for k in h if k.startswith("access-control-")])
+
+    def test_allowed_origins_both_hostnames(self):
+        p = self.port
+        for host in (f"127.0.0.1:{p}", f"localhost:{p}"):
+            for origin in (f"http://127.0.0.1:{p}", f"http://localhost:{p}"):
+                with self.subTest(host=host, origin=origin):
+                    name = f"ok {host} {origin}"
+                    st, _, _ = self.post_bookmark({"Host": host, "Origin": origin}, name)
+                    self.assertEqual(st, 200)
+                    self.assertIn(name, self.names())
+
+    def test_set_with_corrupt_recents_still_reports_success(self):
+        """最近使用檔裡有手改壞的項目：位置已經設好，不能因為去重時 TypeError 回報失敗"""
+        import json
+        app.RECENTS.write_text(json.dumps([{"name": "壞", "lat": "25", "lon": 121}, {"name": "好", "lat": 1, "lon": 2}]),
+                               encoding="utf-8")
+        with mock.patch.object(app, "set_location", return_value={"ok": True, "confirmed": False}):
+            st, _, body = self.raw("POST", "/api/set", {"Origin": f"http://127.0.0.1:{self.port}"},
+                                   json.dumps({"lat": 25.0, "lon": 121.5, "label": "新"}))
+        self.assertEqual(st, 200)
+        self.assertTrue(json.loads(body)["ok"], body)
+        self.assertEqual([r["name"] for r in app.jload(app.RECENTS)], ["新", "好"])
+
+
+# ───────── 設定檔／書籤檔損毀容錯 ─────────
+class CorruptStateFilesTest(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self.d = Path(tempfile.mkdtemp())
+        self.patches = [mock.patch.object(app, "SETTINGS", self.d / "settings.json"),
+                        mock.patch.object(app, "BOOKMARKS", self.d / "bookmarks.json")]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+
+    def backups(self, name):
+        return sorted(self.d.glob(name + ".corrupt-*"))
+
+    def test_settings_with_bom_is_honoured(self):
+        # Windows 記事本／PowerShell 5.1 存的 UTF-8 會帶 BOM：原本整份被當壞檔，關掉的選項默默變回預設
+        app.SETTINGS.write_bytes(b'\xef\xbb\xbf{"restore_on_exit": false}')
+        self.assertEqual(app.load_settings(), {"restore_on_exit": False})
+
+    def test_settings_garbage_variants_fall_back_to_defaults(self):
+        for raw in (b"", b"\x00\x01\x02", b"\xff\xfe{\x00", b'{"restore_on_exit": false', b"null", b"123",
+                    b'{"restore_on_exit": null}', b'{"restore_on_exit": [false]}', b"NaN"):
+            with self.subTest(raw=raw):
+                app.SETTINGS.write_bytes(raw)
+                self.assertEqual(app.load_settings(), {"restore_on_exit": True})
+
+    def test_settings_unknown_keys_ignored_and_dropped_on_save(self):
+        app.SETTINGS.write_text('{"restore_on_exit": false, "evil": "x"}', encoding="utf-8")
+        self.assertEqual(app.load_settings(), {"restore_on_exit": False})
+        app.save_settings({"restore_on_exit": True})
+        import json
+        self.assertEqual(json.loads(app.SETTINGS.read_text(encoding="utf-8")), {"restore_on_exit": True})
+
+    def test_save_over_corrupt_settings_writes_clean_file(self):
+        app.SETTINGS.write_bytes(b"\xff\xfe garbage")
+        self.assertEqual(app.save_settings({"restore_on_exit": False})["settings"], {"restore_on_exit": False})
+        self.assertEqual(app.load_settings(), {"restore_on_exit": False})
+
+    def test_settings_path_is_directory(self):
+        app.SETTINGS.mkdir()
+        self.assertEqual(app.load_settings(), {"restore_on_exit": True})
+        with self.assertRaises(OSError):  # 存不進去要報錯（HTTP 端會變成 ok:false），不能假裝成功
+            app.save_settings({"restore_on_exit": False})
+        self.assertTrue(app.SETTINGS.is_dir())
+
+    def test_bookmarks_with_bom_are_read(self):
+        app.BOOKMARKS.write_bytes('﻿[{"name": "家", "lat": 25.0, "lon": 121.5}]'.encode("utf-8"))
+        self.assertEqual(app.jload(app.BOOKMARKS), [{"name": "家", "lat": 25.0, "lon": 121.5}])
+        self.assertEqual(self.backups("bookmarks.json"), [])
+
+    def test_bad_items_filtered(self):
+        import json
+        items = [{"name": "好", "lat": 25, "lon": 121.5}, {"name": 5, "lat": 1, "lon": 1}, {"name": "字串", "lat": "25", "lon": 1},
+                 {"name": "布林", "lat": True, "lon": 1}, {"name": "超出", "lat": 91, "lon": 1}, {"name": "經度", "lat": 1, "lon": -181},
+                 {"name": "空", "lat": None, "lon": 1}, "x", None]
+        app.BOOKMARKS.write_text(json.dumps(items), encoding="utf-8")
+        self.assertEqual(app.jload(app.BOOKMARKS), [{"name": "好", "lat": 25, "lon": 121.5}])
+        app.BOOKMARKS.write_text('[{"name": "非數", "lat": NaN, "lon": 1}, {"name": "無限", "lat": 1, "lon": Infinity}]',
+                                 encoding="utf-8")
+        self.assertEqual(app.jload(app.BOOKMARKS), [])
+
+    def test_corrupt_bookmarks_backed_up_once_before_overwrite(self):
+        raw = b'[{"name": "\xe5\xae\xb6", "lat": 25, "lon": 121'  # 寫到一半斷掉
+        app.BOOKMARKS.write_bytes(raw)
+        self.assertEqual(app.jload(app.BOOKMARKS), [])
+        self.assertEqual(app.jload(app.BOOKMARKS), [])  # 網頁每次載入都會讀：同樣內容只備份一份
+        baks = self.backups("bookmarks.json")
+        self.assertEqual(len(baks), 1)
+        self.assertEqual(baks[0].read_bytes(), raw)
+        app.jsave(app.BOOKMARKS, [{"name": "新", "lat": 1, "lon": 2}])  # 之後存檔蓋掉原檔，備份還在
+        self.assertEqual(baks[0].read_bytes(), raw)
+        app.BOOKMARKS.write_bytes(b'{"not": "a list"}')  # 另一種壞法：另外備份
+        self.assertEqual(app.jload(app.BOOKMARKS), [])
+        self.assertEqual(len(self.backups("bookmarks.json")), 2)
+
+    def test_empty_or_missing_bookmarks_not_backed_up(self):
+        self.assertEqual(app.jload(app.BOOKMARKS), [])
+        app.BOOKMARKS.write_bytes(b"   \n")
+        self.assertEqual(app.jload(app.BOOKMARKS), [])
+        self.assertEqual(self.backups("bookmarks.json"), [])
+
+    def test_invalid_utf8_bookmarks_backed_up(self):
+        app.BOOKMARKS.write_bytes(b"\xff\xfe[\x00]\x00")  # UTF-16 存檔
+        self.assertEqual(app.jload(app.BOOKMARKS), [])
+        self.assertEqual(len(self.backups("bookmarks.json")), 1)
+
+    def test_backup_failure_does_not_break_load(self):
+        app.BOOKMARKS.write_bytes(b"{broken")
+        import contextlib
+        import io
+        out = io.StringIO()
+        with mock.patch.object(Path, "write_bytes", side_effect=OSError("disk full")), contextlib.redirect_stdout(out):
+            self.assertEqual(app.jload(app.BOOKMARKS), [])
+        self.assertIn("備份讀不懂的 bookmarks.json 失敗", out.getvalue())
