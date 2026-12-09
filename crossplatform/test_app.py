@@ -1220,3 +1220,187 @@ class CorruptStateFilesTest(unittest.TestCase):
         self.assertEqual([b.read_bytes() for b in self.backups("bookmarks.json")], [raw])  # 被丟掉的那筆還找得回來
         app.jload(app.BOOKMARKS)  # 存回去的乾淨檔案不再備份
         self.assertEqual(len(self.backups("bookmarks.json")), 1)
+
+
+class CoordBoundaryTest(unittest.TestCase):
+    """2026-12-10 r2：經緯度邊界、NaN／Inf、極值、型別"""
+
+    def test_exact_limits_and_negative_zero_accepted(self):
+        for lat, lon in ((90, 180), (-90, -180), (0, 0), (-0.0, -0.0), (89.9999999, 179.9999999), (1e-300, -1e-300)):
+            with self.subTest(lat=lat, lon=lon):
+                got = app.coord({"lat": lat, "lon": lon}, "lat", "lon")
+                self.assertEqual(got, (float(lat), float(lon)))
+                self.assertTrue(all(isinstance(v, float) for v in got))
+
+    def test_inf_nan_and_just_outside_rejected(self):
+        inf = float("inf")
+        for lat, lon in ((inf, 0), (-inf, 0), (0, inf), (0, float("nan")), (90.0000001, 0), (0, -180.0000001),
+                         (10 ** 400, 0), ([25], 121), ({"v": 1}, 121), (25, None)):
+            with self.subTest(lat=lat, lon=lon), self.assertRaises(ValueError):
+                app.coord({"lat": lat, "lon": lon}, "lat", "lon")
+
+    def test_missing_keys_rejected(self):
+        with self.assertRaises(ValueError):
+            app.coord({}, "lat", "lon")
+        with self.assertRaises(ValueError):
+            app.coord({"lat": 1}, "lat", "lon")
+
+    def test_valid_item_matches_coord_limits(self):
+        self.assertTrue(app._valid_item({"name": "極", "lat": -90, "lon": 180}))
+        for bad in ({"name": "x", "lat": float("inf"), "lon": 0}, {"name": "x", "lat": 0, "lon": 180.1},
+                    {"name": 1, "lat": 0, "lon": 0}, {"name": "x", "lat": True, "lon": 0}):
+            self.assertFalse(app._valid_item(bad), bad)
+
+
+class RouteMathBoundaryTest(unittest.TestCase):
+    """路線模擬：跨換日線、極區、速度與點數上限"""
+
+    def test_crossing_antimeridian_takes_short_way(self):
+        route = [(0.0, 179.999), (0.0, -179.999)]  # 約 222 m
+        pts, total, truncated = app.gpx_points(route, 1.4)
+        self.assertAlmostEqual(total, 222.4, delta=1)
+        self.assertFalse(truncated)
+        self.assertEqual(pts[0], route[0])
+        self.assertEqual(pts[-1], route[-1])
+        for p in pts:
+            self.assertTrue(-180 <= p[1] <= 180, p)
+            self.assertTrue(abs(p[1]) > 179.99, p)  # 從不繞到 0 度附近
+        self.assertLessEqual(len(pts), int(total / 1.4) + 2)
+
+    def test_crossing_antimeridian_westward(self):
+        route = [(10.0, -179.9995), (10.0, 179.9995)]
+        pts, _, _ = app.gpx_points(route, 0.5)
+        self.assertTrue(all(abs(p[1]) > 179.999 for p in pts), pts)
+
+    def test_normal_route_unchanged_by_wrap_logic(self):
+        route = [(LAT0, LON0), (LAT1, LON0 + 0.001)]
+        pts, _, _ = app.gpx_points(route, 1.4)
+        self.assertTrue(all(LON0 <= p[1] <= LON0 + 0.001 for p in pts))
+        self.assertEqual(pts[-1], route[-1])
+
+    def test_pole_route_finite(self):
+        pts, total, _ = app.gpx_points([(89.999, 0.0), (89.999, 180.0)], 13.9)
+        self.assertTrue(total > 0 and all(p[0] == p[0] and p[1] == p[1] for p in pts))
+
+    def test_speed_floor_and_truncation(self):
+        route = [(0.0, 0.0), (0.0, 0.001)]  # 約 111 m
+        pts, total, _ = app.gpx_points(route, 0)  # 速度 0：步長至少 0.5 m，不會除以 0 或無限點
+        self.assertLessEqual(len(pts), int(total / 0.5) + 2)
+        far = [(0.0, 0.0), (0.0, 1.0)]  # 約 111 km，步行每秒一點 > 5000
+        pts, _, truncated = app.gpx_points(far, 1.4)
+        self.assertTrue(truncated)
+        self.assertEqual(len(pts), app.MAX_GPX_POINTS + 1)
+
+    def test_duplicate_points_no_zero_division(self):
+        pts, total, _ = app.gpx_points([(LAT0, LON0), (LAT0, LON0), (LAT1, LON0)], 1.4)
+        self.assertGreater(total, 100)
+        self.assertEqual(pts[-1], (LAT1, LON0))
+
+    def test_gpx_uses_fixed_decimals_not_exponent(self):
+        gpx = app.make_gpx([(0.00001, -0.00001)], mps=1.4)
+        self.assertNotIn("e-", gpx)
+        self.assertIn('lat="0.0000100" lon="-0.0000100"', gpx)
+        self.assertEqual(trkpts(gpx)[0], (0.00001, -0.00001))
+
+
+class RouteServiceValidationTest(unittest.TestCase):
+    """路線服務回的點要驗證：壞點整條不用，換下一個服務／直線"""
+    S, E = (LAT0, LON0), (LAT1, LON0)
+
+    def run_with(self, answers):
+        answers = list(answers)
+        with mock.patch.object(app, "_curl_json", side_effect=lambda url, timeout=15: answers.pop(0)):
+            return app.route_coords(self.S, self.E, "walk")
+
+    def wrap(self, coords):
+        return {"routes": [{"geometry": {"coordinates": coords}}]}
+
+    def test_bad_points_fall_through(self):
+        good = self.wrap([[LON0, LAT0], [LON0, LAT1]])
+        for bad in ([[LON0, LAT0], ["121.5", LAT1]], [[LON0, LAT0], [None, None]], [[LON0, LAT0], [LON0, float("nan")]],
+                    [[LON0, LAT0], [200, LAT1]], [[LON0, LAT0], [LON0]], [[LON0, LAT0], "x"]):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.run_with([self.wrap(bad), good]), [(LAT0, LON0), (LAT1, LON0)])
+                self.assertEqual(self.run_with([self.wrap(bad), self.wrap(bad)]), [self.S, self.E])
+
+    def test_int_coords_become_floats(self):
+        r = self.run_with([self.wrap([[121, 25], [122, 26]])])
+        self.assertEqual(r, [(25.0, 121.0), (26.0, 122.0)])
+        self.assertTrue(all(isinstance(v, float) for p in r for v in p))
+
+
+@mock.patch.dict(os.environ, {"PYTHONPATH": FAKE})
+class ApiParamBoundaryHttpTest(MovementWithFakeTest):
+    """本機 HTTP API：參數型別錯誤回 ok:false、不改位置也不寫最近使用；body 邊界回 400"""
+    # 只借用 MovementWithFakeTest 的伺服器／tearDown，不重跑它的測試
+    test_nudge_set_skips_recents = test_route_without_start_or_last_position_errors = None
+    test_set_then_route_from_last_position_then_stop = None
+
+    def raw(self, path, data, headers=None):
+        import http.client
+        c = http.client.HTTPConnection("127.0.0.1", self.srv.server_port, timeout=10)
+        h = {"Host": f"127.0.0.1:{self.srv.server_port}", "Origin": f"http://127.0.0.1:{self.srv.server_port}",
+             "Content-Type": "application/json"}
+        h.update(headers or {})
+        c.request("POST", path, body=data, headers=h)
+        r = c.getresponse()
+        import json
+        out = r.status, json.loads(r.read() or b"{}")
+        c.close()
+        return out
+
+    def test_set_rejects_bad_coords_without_side_effects(self):
+        self.assertTrue(self.post("/api/start")["ok"])
+        before = app.RECENTS.read_text(encoding="utf-8") if app.RECENTS.exists() else None
+        for body in ({"lat": "25", "lon": 121}, {"lat": 91, "lon": 0}, {"lat": 0}, {"lat": True, "lon": 1}):
+            with self.subTest(body=body):
+                r = self.post("/api/set", body)
+                self.assertFalse(r["ok"])
+                self.assertIn("座標", r["error"])
+        # JSON 的 NaN／Infinity（json.loads 預設接受）也要擋
+        for raw in (b'{"lat": NaN, "lon": 0}', b'{"lat": Infinity, "lon": 0}', b'{"lat": 0, "lon": -Infinity}'):
+            st, r = self.raw("/api/set", raw)
+            self.assertEqual(st, 200)
+            self.assertFalse(r["ok"], raw)
+        self.assertIsNone(app._last["lat"])
+        after = app.RECENTS.read_text(encoding="utf-8") if app.RECENTS.exists() else None
+        self.assertEqual(before, after)
+
+    def test_route_bad_mode_falls_back_to_walk(self):
+        self.assertTrue(self.post("/api/start")["ok"])
+        self.post("/api/set", {"lat": LAT0, "lon": LON0})
+        for mode in (["walk"], {"m": 1}, 5, "teleport", None):
+            with self.subTest(mode=mode):
+                r = self.post("/api/route", {"elat": LAT1, "elon": LON0, "mode": mode})
+                self.assertTrue(r["ok"], r)
+                self.assertGreaterEqual(r["duration_s"], 75)  # 111 m ÷ 1.4 m/s：步行速度
+                app.stop_sim()
+                app._last.update(lat=LAT0, lon=LON0)
+
+    def test_route_partial_start_rejected(self):
+        self.assertTrue(self.post("/api/start")["ok"])
+        r = self.post("/api/route", {"slat": LAT0, "elat": LAT1, "elon": LON0})
+        self.assertFalse(r["ok"])
+        self.assertIn("座標", r["error"])
+
+    def test_bookmark_add_boundaries(self):
+        r = self.post("/api/bookmarks/add", {"name": "   ", "lat": 1, "lon": 1})
+        self.assertFalse(r["ok"])
+        r = self.post("/api/bookmarks/add", {"name": "x" * 500, "lat": -90, "lon": 180})
+        self.assertTrue(r["ok"])
+        import json
+        bm = json.loads(app.BOOKMARKS.read_text(encoding="utf-8"))
+        self.assertEqual(len(bm[-1]["name"]), app.NAME_MAX)
+        self.post("/api/bookmarks/del", {"name": bm[-1]["name"]})
+
+    def test_body_errors(self):
+        st, r = self.raw("/api/set", b"[1, 2]")
+        self.assertEqual(st, 200)
+        self.assertFalse(r["ok"])
+        st, r = self.raw("/api/set", b"\xff\xfe")  # 不是 UTF-8
+        self.assertEqual(st, 200)
+        self.assertFalse(r["ok"])
+        st, r = self.raw("/api/set", b"{}", {"Content-Length": "-1"})
+        self.assertEqual(st, 400)
+        st, r = self.raw("/api/nope", b"{}")
+        self.assertEqual(st, 404)

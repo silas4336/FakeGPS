@@ -178,9 +178,15 @@ def route_coords(start, end, mode):
             coords = _curl_json(url)["routes"][0]["geometry"]["coordinates"]  # [lon,lat]
         except Exception:  # noqa: BLE001  服務掛了／格式不對：換下一個
             continue
-        if len(coords) >= 2:  # 空路線送進 gpx_points 會 IndexError
-            return [(c[1], c[0]) for c in coords]
+        if len(coords) >= 2 and all(_valid_lonlat(c) for c in coords):  # 空路線送進 gpx_points 會 IndexError；
+            return [(float(c[1]), float(c[0])) for c in coords]  # 壞點（字串、null、NaN、超出範圍）整條不用，換下一個
     return [tuple(start), tuple(end)]
+
+
+def _valid_lonlat(c):
+    """路線服務回的一個點 [lon, lat]：兩個數字都在範圍內（NaN、布林、字串都不收）"""
+    return (isinstance(c, (list, tuple)) and len(c) >= 2
+            and _num(c[0], 180) and _num(c[1], 90))
 
 
 MAX_GPX_POINTS = 5000
@@ -212,7 +218,18 @@ def gpx_points(route, mps, interval=1.0):
         seg = cum[i] - cum[i-1]
         f = (t - cum[i-1]) / seg if seg > 0 else 0
         a, b = route[i-1], route[i]
-        return (a[0] + (b[0]-a[0])*f, a[1] + (b[1]-a[1])*f)
+        # 經度走短邊：179.9 → -179.9 只差 0.2 度，原本線性內插會繞地球大半圈（距離卻用 haversine 算短邊）
+        dlon = b[1] - a[1]
+        if dlon > 180:
+            dlon -= 360
+        elif dlon < -180:
+            dlon += 360
+        lon = a[1] + dlon * f
+        if lon > 180:
+            lon -= 360
+        elif lon < -180:
+            lon += 360
+        return (a[0] + (b[0]-a[0])*f, lon)
 
     # ponytail: 沿用原本 5000 點上限（每秒一點 ≈ 83 分鐘），超過就截斷並回報給前端
     n = int(total / step)
@@ -231,7 +248,8 @@ def make_gpx(route, mps, interval=1.0, pts=None):
     base = time.time()
     for k, c in enumerate(pts):
         t = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(base + k * interval))
-        lines.append(f'<trkpt lat="{c[0]}" lon="{c[1]}"><time>{t}</time></trkpt>')
+        # 固定小數（7 位 ≈ 1 cm）：repr 在 0 附近會寫成 1e-05，GPX 的 xsd:decimal 不允許指數表示法
+        lines.append(f'<trkpt lat="{c[0]:.7f}" lon="{c[1]:.7f}"><time>{t}</time></trkpt>')
     lines += ["</trkseg></trk>", "</gpx>"]
     return "\n".join(lines)
 
@@ -758,8 +776,11 @@ class H(BaseHTTPRequestHandler):
                 start = coord(b, "slat", "slon") if b.get("slat") is not None else (_last["lat"], _last["lon"])
                 if start[0] is None:
                     return self._send(200, {"ok": False, "error": "沒有起點：先設定一次位置，或用「設為起點」"})
-                coords = route_coords(start, coord(b, "elat", "elon"), b.get("mode", "walk"))
-                mps = {"walk": 1.4, "bike": 5.5, "drive": 13.9}.get(b.get("mode", "walk"), 1.4)
+                mode = b.get("mode", "walk")
+                if not isinstance(mode, str) or mode not in ROUTERS:  # [] / {} 原本在 dict.get 丟 unhashable TypeError
+                    mode = "walk"
+                coords = route_coords(start, coord(b, "elat", "elon"), mode)
+                mps = {"walk": 1.4, "bike": 5.5, "drive": 13.9}[mode]
                 return self._send(200, play_route(coords, mps))
             if u.path == "/api/bookmarks/add":
                 name, (lat, lon) = label(b.get("name"), required=True), coord(b, "lat", "lon")
