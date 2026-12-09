@@ -346,14 +346,17 @@ def start_tunnel():
 
 
 def _start_tunnel():
+    if not (proc_alive(_tunnel["proc"]) and _tunnel["host"]):
+        # 舊 tunnel 斷了（拔線、鎖定）：還掛著的模擬程序綁的是舊的 RSD 位址，已經送不到手機，
+        # 不收掉的話畫面會一直顯示「模擬中」，下次 stop 也只是收一支早就沒用的程序。
+        # 要在偵測裝置之前收：線拔掉時偵測會失敗，收晚了畫面就一直卡在「模擬中」
+        stop_sim()
     _tunnel["step"] = "detect"
     dev = device(fresh=True)
     if not dev:
         return _fail("detect", "未偵測到 iPhone（請插上 USB、解鎖、信任；Windows 需安裝 Apple 裝置 app）")
 
-    if not (proc_alive(_tunnel["proc"]) and _tunnel["host"]):
-        # 舊 tunnel 斷了（拔線、鎖定）才會走到這裡：還掛著的模擬程序綁的是舊的 RSD 位址，已經送不到手機，
-        # 不收掉的話畫面會一直顯示「模擬中」，下次 stop 也只是收一支早就沒用的程序
+    if not (proc_alive(_tunnel["proc"]) and _tunnel["host"]):  # 偵測裝置期間才斷的也算：再收一次（沒在跑就什麼都不做）
         stop_sim()
         _tunnel["step"] = "tunnel"
         outputs, why = [], None
@@ -545,16 +548,35 @@ def _valid_item(x):
             and _num(x.get("lat"), 90) and _num(x.get("lon"), 180))
 
 
+MAX_CORRUPT_BACKUPS = 10  # 每個檔案最多留幾份 .corrupt-*：檔案一直被寫壞（每次內容都不同）時不會無限長
+
+
 def _backup_corrupt(path, raw):
     """讀不懂的檔案先留一份 <檔名>.corrupt-<內容雜湊>，再讓後面的存檔覆蓋原檔。
-    原本壞檔被當成空清單，下一次加書籤就把整份蓋掉、救不回來。同樣內容只備份一次（網頁每次載入都會讀）"""
+    原本壞檔被當成空清單，下一次加書籤就把整份蓋掉、救不回來。同樣內容只備份一次（網頁每次載入都會讀）。
+    用 O_EXCL 建檔：兩個請求同時讀到壞檔不會互相蓋寫，備份名稱已經是捷徑（symlink）也不會沿著寫到別處；
+    權限 0600（書籤是常去的地點，macOS／Linux 不讓別的使用者讀）；寫到一半失敗就刪掉，下次再備份"""
     if not raw.strip():
         return
     bak = path.with_name(f"{path.name}.corrupt-{hashlib.sha1(raw).hexdigest()[:8]}")
     try:
-        if not bak.exists():
-            bak.write_bytes(raw)
+        if os.path.lexists(bak):
+            return
+        if sum(q.name.startswith(path.name + ".corrupt-") for q in path.parent.iterdir()) >= MAX_CORRUPT_BACKUPS:
+            print(f"{path.name} 的損毀備份已經有 {MAX_CORRUPT_BACKUPS} 份，這次不再備份")
+            return
+        fd = os.open(bak, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+                     | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    except FileExistsError:  # 別的請求剛好先備份了同樣內容
+        return
     except OSError as e:
+        print(f"備份讀不懂的 {path.name} 失敗：{e}")
+        return
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw)
+    except OSError as e:
+        bak.unlink(missing_ok=True)  # 不留半份：留著的話之後看到「已經備份過」就再也不備份
         print(f"備份讀不懂的 {path.name} 失敗：{e}")
 
 
@@ -574,7 +596,10 @@ def jload(path):
     if not isinstance(data, list):
         _backup_corrupt(path, raw)
         return []
-    return [x for x in data if _valid_item(x)]
+    items = [x for x in data if _valid_item(x)]
+    if len(items) != len(data):  # 有手改壞的項目：下一次存檔會把它們丟掉，先留原檔
+        _backup_corrupt(path, raw)
+    return items
 
 
 def jsave(path, data):

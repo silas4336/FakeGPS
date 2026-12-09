@@ -856,6 +856,27 @@ class TunnelDropStateMachineTest(unittest.TestCase):
         self.assertEqual(r["step"], "detect")
         self.assertIn("未偵測到", r["error"])
 
+    def test_unplugged_reconnect_still_stops_stale_sim(self):
+        # 線拔掉後按連線：偵測會失敗，但綁在舊 tunnel 的模擬程序也要收掉，畫面不能一直顯示「模擬中」
+        self.assertTrue(app.start_tunnel()["ok"])
+        self.assertTrue(app.set_location(LAT0, LON0)["ok"])
+        stale = app._sim["proc"]
+        self.drop_tunnel()
+        with mock.patch.object(app, "detect_devices", return_value=[]):
+            self.assertEqual(app.start_tunnel()["step"], "detect")
+        self.assertIsNotNone(stale.poll())
+        self.assertFalse(self.status()["simulating"])
+
+    def test_connect_again_while_tunnel_alive_keeps_simulation(self):
+        # tunnel 還活著時再按連線（例如重新掛載）：模擬程序還有效，不能被收掉
+        self.assertTrue(app.start_tunnel()["ok"])
+        self.assertTrue(app.set_location(LAT0, LON0)["ok"])
+        sim = app._sim["proc"]
+        self.assertTrue(app.start_tunnel()["ok"])
+        self.assertIs(app._sim["proc"], sim)
+        self.assertIsNone(sim.poll())
+        self.assertTrue(self.status()["simulating"])
+
     def test_shutdown_after_drop_does_not_wait_on_clear(self):
         self.assertTrue(app.start_tunnel()["ok"])
         self.assertTrue(app.set_location(LAT0, LON0)["ok"])
@@ -1100,6 +1121,102 @@ class CorruptStateFilesTest(unittest.TestCase):
         import contextlib
         import io
         out = io.StringIO()
-        with mock.patch.object(Path, "write_bytes", side_effect=OSError("disk full")), contextlib.redirect_stdout(out):
+        with mock.patch.object(app.os, "open", side_effect=OSError("disk full")), contextlib.redirect_stdout(out):
             self.assertEqual(app.jload(app.BOOKMARKS), [])
         self.assertIn("備份讀不懂的 bookmarks.json 失敗", out.getvalue())
+        self.assertEqual(self.backups("bookmarks.json"), [])
+
+    # ── 12/10 第二輪複查：.corrupt-* 備份本身的競態、權限、半份檔、數量上限 ──
+    def quiet(self):
+        import contextlib
+        import io
+        self.out = io.StringIO()
+        return contextlib.redirect_stdout(self.out)
+
+    def test_partial_backup_write_is_removed_and_retried(self):
+        raw = b"{broken partial"
+        app.BOOKMARKS.write_bytes(raw)
+
+        class Boom:
+            def __init__(self, fd, mode):
+                os.close(fd)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def write(self, b):
+                raise OSError("disk full")
+
+        with mock.patch.object(app.os, "fdopen", Boom), self.quiet():
+            self.assertEqual(app.jload(app.BOOKMARKS), [])
+        self.assertIn("備份讀不懂的 bookmarks.json 失敗", self.out.getvalue())
+        self.assertEqual(self.backups("bookmarks.json"), [])  # 不留半份，不然之後會以為已經備份過
+        self.assertEqual(app.jload(app.BOOKMARKS), [])  # 空間恢復後再讀：這次備份成功
+        self.assertEqual([b.read_bytes() for b in self.backups("bookmarks.json")], [raw])
+
+    def test_existing_backup_name_is_never_overwritten(self):
+        import hashlib
+        raw = b"[{not json"
+        bak = self.d / f"bookmarks.json.corrupt-{hashlib.sha1(raw).hexdigest()[:8]}"
+        bak.write_bytes(b"user's own file")
+        app.BOOKMARKS.write_bytes(raw)
+        self.assertEqual(app.jload(app.BOOKMARKS), [])
+        self.assertEqual(bak.read_bytes(), b"user's own file")
+
+    def test_backup_is_private_on_posix(self):
+        app.BOOKMARKS.write_bytes(b"{secret places")
+        app.jload(app.BOOKMARKS)
+        (bak,) = self.backups("bookmarks.json")
+        if os.name == "posix":  # Windows 沒有 0600 這種權限位元，靠使用者資料夾的 ACL
+            self.assertEqual(bak.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(bak.read_bytes(), b"{secret places")
+
+    def test_concurrent_readers_make_exactly_one_backup(self):
+        import threading
+        raw = b'[{"name": "x", "lat": 1, "lon":'
+        app.BOOKMARKS.write_bytes(raw)
+        errors, start = [], threading.Barrier(8)
+
+        def read():
+            try:
+                start.wait()
+                self.assertEqual(app.jload(app.BOOKMARKS), [])
+            except Exception as e:  # 收集起來在主執行緒報錯，不吞掉
+                errors.append(e)
+
+        with self.quiet():
+            ts = [threading.Thread(target=read) for _ in range(8)]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join()
+        self.assertEqual(errors, [])
+        self.assertEqual([b.read_bytes() for b in self.backups("bookmarks.json")], [raw])
+        self.assertNotIn("失敗", self.out.getvalue())
+
+    def test_backup_count_is_capped_per_file(self):
+        for i in range(app.MAX_CORRUPT_BACKUPS):
+            (self.d / f"bookmarks.json.corrupt-old{i}").write_bytes(b"x")
+        (self.d / "other.json.corrupt-aaaa").write_bytes(b"x")  # 別的檔案的備份不算
+        app.BOOKMARKS.write_bytes(b"{yet another broken")
+        with self.quiet():
+            self.assertEqual(app.jload(app.BOOKMARKS), [])
+        self.assertEqual(len(self.backups("bookmarks.json")), app.MAX_CORRUPT_BACKUPS)
+        self.assertIn("損毀備份已經有", self.out.getvalue())
+        (self.d / "bookmarks.json.corrupt-old0").unlink()
+        self.assertEqual(app.jload(app.BOOKMARKS), [])  # 使用者清掉一份後又能備份
+        self.assertEqual(len(self.backups("bookmarks.json")), app.MAX_CORRUPT_BACKUPS)
+
+    def test_partly_invalid_list_backed_up_before_save_drops_items(self):
+        import json
+        raw = json.dumps([{"name": "好", "lat": 1, "lon": 2}, {"name": "手改", "lat": "25.03", "lon": 121.5}],
+                         ensure_ascii=False).encode("utf-8")
+        app.BOOKMARKS.write_bytes(raw)
+        self.assertEqual(app.jload(app.BOOKMARKS), [{"name": "好", "lat": 1, "lon": 2}])
+        app.jsave(app.BOOKMARKS, app.jload(app.BOOKMARKS) + [{"name": "新", "lat": 3, "lon": 4}])
+        self.assertEqual([b.read_bytes() for b in self.backups("bookmarks.json")], [raw])  # 被丟掉的那筆還找得回來
+        app.jload(app.BOOKMARKS)  # 存回去的乾淨檔案不再備份
+        self.assertEqual(len(self.backups("bookmarks.json")), 1)
