@@ -77,9 +77,9 @@ python -m pymobiledevice3 developer dvt simulate-location set --rsd <HOST> <PORT
 
 ## Commit 慣例
 
-Conventional commits（`feat:`/`fix:`/`docs:`…），commit 訊息結尾加：
+Conventional commits（`feat:`/`fix:`/`docs:`…），commit 訊息結尾加實際使用的模型（名稱換成當下的模型），例如：
 ```
-Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ```
 
 ## 僅限 macOS、Windows 不適用的部分（別套用到 Windows）
