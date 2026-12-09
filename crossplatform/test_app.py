@@ -533,6 +533,100 @@ class LocalOnlyHttpTest(unittest.TestCase):
         self.assertFalse(r["ok"])
         self.assertNotIn("壞", [b["name"] for b in app.jload(app.BOOKMARKS)])
 
+    def test_bookmark_name_must_be_text_and_is_trimmed(self):
+        st, r = self.req("POST", "/api/bookmarks/add", self.same_origin(), {"name": 123, "lat": 1, "lon": 1})
+        self.assertFalse(r["ok"])
+        st, r = self.req("POST", "/api/bookmarks/add", self.same_origin(), {"name": "   ", "lat": 1, "lon": 1})
+        self.assertFalse(r["ok"])
+        st, r = self.req("POST", "/api/bookmarks/add", self.same_origin(),
+                         {"name": "  公司  " + "長" * 200, "lat": 1, "lon": 1})
+        self.assertTrue(r["ok"])
+        names = [b["name"] for b in app.jload(app.BOOKMARKS)]
+        self.assertNotIn(123, names)
+        saved = [n for n in names if n.startswith("公司")]
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(len(saved[0]), app.NAME_MAX)
+
+    def test_non_object_body_is_a_clear_error(self):
+        st, r = self.req("POST", "/api/bookmarks/add", self.same_origin(), [1, 2, 3])
+        self.assertEqual(st, 200)
+        self.assertFalse(r["ok"])
+        self.assertIn("JSON 物件", r["error"])
+
+    def test_concurrent_bookmark_adds_are_all_kept(self):
+        import threading
+        names = [f"並行{i}" for i in range(12)]
+        ts = [threading.Thread(target=self.req, args=("POST", "/api/bookmarks/add", self.same_origin(),
+                                                      {"name": n, "lat": 1, "lon": 1})) for n in names]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        saved = {b["name"] for b in app.jload(app.BOOKMARKS)}
+        self.assertTrue(set(names) <= saved, set(names) - saved)
+
+
+class JsaveTest(unittest.TestCase):
+    def test_failed_write_keeps_old_file(self):
+        import tempfile
+        f = Path(tempfile.mkdtemp()) / "bm.json"
+        app.jsave(f, [{"name": "家", "lat": 1, "lon": 2}])
+        # 孤立 surrogate 在寫檔途中才編碼失敗：原本直接 write_text 會先清空原檔，書籤全沒了
+        with self.assertRaises(UnicodeEncodeError):
+            app.jsave(f, [{"name": "\ud800", "lat": 1, "lon": 2}])
+        self.assertEqual(app.jload(f), [{"name": "家", "lat": 1, "lon": 2}])
+        self.assertEqual(list(f.parent.glob("*.tmp")), [])
+
+    def test_label(self):
+        self.assertEqual(app.label("  家 "), "家")
+        self.assertEqual(app.label(None), "")
+        self.assertEqual(app.label(5), "")
+        self.assertEqual(len(app.label("x" * 500)), app.NAME_MAX)
+        with self.assertRaises(ValueError):
+            app.label(" ", required=True)
+        with self.assertRaises(ValueError):
+            app.label(["a"], required=True)
+
+
+@mock.patch.dict(os.environ, {"PYTHONPATH": FAKE})
+class SimLifecycleWithFakeTest(unittest.TestCase):
+    """模擬程序／tunnel 的生命週期：連點不留孤兒程序、關程式會收乾淨。"""
+
+    def tearDown(self):
+        app.shutdown()
+        app._last.update(lat=None, lon=None)
+
+    def test_rapid_sets_leave_exactly_one_sim_process(self):
+        import threading
+        self.assertTrue(app.start_tunnel()["ok"])
+        spawned, real = [], app._spawn_sim
+
+        def spy(cmd):
+            p = real(cmd)
+            spawned.append(p)
+            return p
+
+        with mock.patch.object(app, "_spawn_sim", spy):
+            ts = [threading.Thread(target=app.set_location, args=(LAT0 + i * 0.001, LON0)) for i in range(4)]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join()
+        self.assertEqual(len(spawned), 4)
+        alive = [p for p in spawned if p.poll() is None]
+        self.assertEqual(alive, [app._sim["proc"]])
+
+    def test_shutdown_stops_tunnel_and_sim(self):
+        self.assertTrue(app.start_tunnel()["ok"])
+        self.assertTrue(app.set_location(LAT0, LON0)["ok"])
+        tunnel, sim = app._tunnel["proc"], app._sim["proc"]
+        app.shutdown()
+        self.assertIsNotNone(tunnel.poll())
+        self.assertIsNotNone(sim.poll())
+        self.assertIsNone(app._tunnel["proc"])
+        self.assertIsNone(app._sim["proc"])
+        self.assertFalse(app.tunnel_ready())
+
 
 if __name__ == "__main__":
     unittest.main()

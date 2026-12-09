@@ -53,6 +53,11 @@ _tunnel = {"proc": None, "host": None, "port": None, "step": None, "tail": None,
 MAX_BODY = 64 * 1024  # POST body 上限（書籤／路線都很小）
 _sim = {"proc": None, "err": None, "started": None, "duration": None}
 _last = {"lat": None, "lon": None}  # 最近一次送出的位置，路線的預設起點
+# 模擬子程序的鎖：伺服器是 ThreadingHTTPServer，搖桿連按時兩個 /api/set 會同時 stop_sim → spawn，
+# 後到的覆蓋 _sim["proc"]，先開的那支 `simulate-location set` 變成孤兒、一直搶著設位置
+_sim_lock = threading.RLock()
+_store_lock = threading.Lock()  # 書籤／最近使用「讀 → 改 → 寫」不能交錯，不然會蓋掉別人剛存的
+NAME_MAX = 80
 
 
 # ───────── shell ─────────
@@ -377,6 +382,11 @@ def _start_tunnel():
 
 
 def set_location(lat, lon):
+    with _sim_lock:
+        return _set_location(lat, lon)
+
+
+def _set_location(lat, lon):
     if not tunnel_ready():
         return {"ok": False, "error": "請先連線手機"}
     stop_sim()
@@ -404,6 +414,11 @@ def _sim_error():
 
 
 def play_route(coords, mps):
+    with _sim_lock:
+        return _play_route(coords, mps)
+
+
+def _play_route(coords, mps):
     if not tunnel_ready():
         return {"ok": False, "error": "請先連線手機"}
     pts, total, truncated = gpx_points(coords, mps)
@@ -417,6 +432,11 @@ def play_route(coords, mps):
 
 
 def stop_sim():
+    with _sim_lock:
+        _stop_sim()
+
+
+def _stop_sim():
     if proc_alive(_sim["proc"]):
         _sim["proc"].terminate()
         try:
@@ -433,6 +453,11 @@ def stop_sim():
 
 
 def clear_location():
+    with _sim_lock:
+        return _clear_location()
+
+
+def _clear_location():
     stop_sim()
     if not _tunnel["host"]:
         return {"ok": True}
@@ -452,6 +477,21 @@ def tunnel_lost():
         return None
     detail = "\n".join(_tunnel["tail"] or [])
     return {"code": p.returncode, "detail": detail, "hint": hint_for(detail, "USB 可能鬆了或手機鎖定了，請重新連線")}
+
+
+def shutdown():
+    """關伺服器時收掉子程序。原本 Ctrl+C 後 tunnel（佔著 TUN 介面）和模擬程序都還在背景跑，
+    下次開程式連線會撞到舊的 tunnel，只能去工作管理員砍"""
+    stop_sim()
+    p = _tunnel["proc"]
+    if proc_alive(p):
+        p.terminate()
+        try:
+            p.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+    _tunnel.update(proc=None, host=None, port=None, step=None, mounted=False)
 
 
 def status():
@@ -485,7 +525,24 @@ def jload(path):
 
 
 def jsave(path, data):
-    Path(path).write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    """先寫暫存檔再換掉：寫到一半當掉的話，jload 讀到壞檔會當成空清單，下一次存書籤就把全部書籤蓋掉"""
+    path = Path(path)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}-{threading.get_ident()}.tmp")
+    try:
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)  # 原檔沒動；寫一半的暫存檔不留
+        raise
+
+
+def label(v, required=False):
+    """書籤名稱／最近使用標籤：只收字串、去頭尾空白、最多 NAME_MAX 字（原本什麼型別都存進檔案）"""
+    if not isinstance(v, str) or (required and not v.strip()):
+        if required:
+            raise ValueError("名稱不能是空的")
+        return ""
+    return v.strip()[:NAME_MAX]
 
 
 def coord(b, klat, klon):
@@ -541,7 +598,10 @@ class H(BaseHTTPRequestHandler):
         return n if 0 <= n <= MAX_BODY else None
 
     def _body(self, n):
-        return json.loads(self.rfile.read(n).decode()) if n else {}
+        b = json.loads(self.rfile.read(n).decode()) if n else {}
+        if not isinstance(b, dict):  # 例如 [] 或 "x"：原本到 b.get 才 AttributeError，訊息看不懂
+            raise ValueError("請求內容要是 JSON 物件")
+        return b
 
     def do_GET(self):
         if not self._local_only():
@@ -576,10 +636,11 @@ class H(BaseHTTPRequestHandler):
                 lat, lon = coord(b, "lat", "lon")
                 r = set_location(lat, lon)
                 if r.get("ok") and not b.get("nudge"):  # 搖桿微調不灌爆「最近使用」
-                    rec = jload(RECENTS)
-                    rec = [x for x in rec if abs(x["lat"]-lat) > 1e-5 or abs(x["lon"]-lon) > 1e-5]
-                    rec.insert(0, {"name": b.get("label", ""), "lat": lat, "lon": lon})
-                    jsave(RECENTS, rec[:12])
+                    with _store_lock:
+                        rec = jload(RECENTS)
+                        rec = [x for x in rec if abs(x["lat"]-lat) > 1e-5 or abs(x["lon"]-lon) > 1e-5]
+                        rec.insert(0, {"name": label(b.get("label")), "lat": lat, "lon": lon})
+                        jsave(RECENTS, rec[:12])
                 return self._send(200, r)
             if u.path == "/api/clear":
                 return self._send(200, clear_location())
@@ -594,13 +655,16 @@ class H(BaseHTTPRequestHandler):
                 mps = {"walk": 1.4, "bike": 5.5, "drive": 13.9}.get(b.get("mode", "walk"), 1.4)
                 return self._send(200, play_route(coords, mps))
             if u.path == "/api/bookmarks/add":
-                bm = [x for x in jload(BOOKMARKS) if x["name"] != b["name"]]
-                lat, lon = coord(b, "lat", "lon")
-                bm.append({"name": b["name"], "lat": lat, "lon": lon})
-                jsave(BOOKMARKS, bm)
+                name, (lat, lon) = label(b.get("name"), required=True), coord(b, "lat", "lon")
+                with _store_lock:
+                    bm = [x for x in jload(BOOKMARKS) if x["name"] != name]
+                    bm.append({"name": name, "lat": lat, "lon": lon})
+                    jsave(BOOKMARKS, bm)
                 return self._send(200, {"ok": True})
             if u.path == "/api/bookmarks/del":
-                jsave(BOOKMARKS, [x for x in jload(BOOKMARKS) if x["name"] != b["name"]])
+                name = b.get("name")  # 刪除照原樣比對：舊檔裡可能有沒去空白的名稱
+                with _store_lock:
+                    jsave(BOOKMARKS, [x for x in jload(BOOKMARKS) if x["name"] != name])
                 return self._send(200, {"ok": True})
         except Exception as e:  # noqa: BLE001
             return self._send(200, {"ok": False, "error": str(e)})
@@ -615,7 +679,13 @@ def main():
         webbrowser.open(url)
     except Exception:  # noqa: BLE001
         pass
-    srv.serve_forever()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("關閉中…")
+    finally:
+        shutdown()
+        srv.server_close()
 
 
 if __name__ == "__main__":
