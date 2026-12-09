@@ -37,13 +37,16 @@ browser (index.html, Leaflet)
   │                                                                   └► simulate-location play (kept running)
   │  POST /api/stop|clear ──► stop_sim / simulate-location clear
   │  GET  /api/search ──────► geocode (Photon)
+  │  GET/POST /api/settings ► settings.json (restore_on_exit)
   └  GET/POST /api/bookmarks* ► bookmarks.json
 ```
+
+On exit (`Ctrl+C` or closing the window), `shutdown()` clears the simulated location while the tunnel is still up, then stops the tunnel and the sim process. The *Restore real location on exit* checkbox (`restore_on_exit` in `~/.fakegps/settings.json`, default on) turns the clear off; a failed clear is printed and shutdown carries on.
 
 Every request first goes through `H._local_only()`. The server runs as Administrator/root because the tunnel creates a network interface, so this check is what keeps other web pages from driving the phone.
 
 ## 3. Tests and dev tools
 
-- `crossplatform/test_app.py` — stdlib `unittest`, no iPhone needed: `cd crossplatform && py -m unittest`. Covers GPX resampling, tunnel command order and fallbacks, RSD parsing, UTF-8 decoding, routing fallbacks, the start-tunnel chain against a fake pymobiledevice3, movement, status polling, multiple devices, coordinate validation, clear failures, the tunnel lock and the local-only HTTP check.
+- `crossplatform/test_app.py` — stdlib `unittest`, no iPhone needed: `cd crossplatform && py -m unittest`. Covers GPX resampling, tunnel command order and fallbacks, RSD parsing, UTF-8 decoding, routing fallbacks, the start-tunnel chain against a fake pymobiledevice3, movement, status polling, multiple devices, coordinate validation, clear failures, settings and restore-on-exit, the tunnel lock and the local-only HTTP check.
 - `crossplatform/devtools/fake_pmd3/` — a fake `pymobiledevice3` package (behaviour set by environment variables) used by the tests and by `devtools/fake_server.py`, which starts the UI on port 18765 with a temporary state folder.
 - `.github/workflows/build-windows.yml` — builds the single Windows `.exe` with PyInstaller (`FakeGPS.spec`).

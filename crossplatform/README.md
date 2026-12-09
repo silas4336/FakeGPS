@@ -43,6 +43,9 @@ On macOS you likely want the native app instead — see the main README.
 - The local API only answers requests whose `Host` is `127.0.0.1` / `localhost` on its own port, and
   whose `Origin` (if any) matches. Other web pages can't move your phone or read device info
   (CSRF / DNS-rebinding protection). Coordinates are type- and range-checked before they reach the device.
+- **Restore real location on exit** (checkbox under the coordinate box, on by default): when you stop the
+  server it clears the simulated location before closing the tunnel, so the phone goes back to real GPS.
+  Untick it to keep the simulated location after quitting. Saved in `~/.fakegps/settings.json`.
 - iOS **17+** only (modern RemoteXPC tunnel). The backend tries `lockdown start-tunnel` first and
   falls back to `remote start-tunnel -t usb`. On iOS 17.4+ (incl. iOS 18 / 26+) only the
   `lockdown` path works — the old `remote -t usb` path returns *"No tunnel services discovered /

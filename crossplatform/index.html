@@ -84,6 +84,7 @@
         <button class="g" id="b-star">⭐</button>
         <button class="g" id="b-clear">清除</button>
       </div>
+      <label class="muted" style="display:block;margin-top:6px"><input type="checkbox" id="restore-exit" checked> 關閉程式時恢復真實位置</label>
     </div>
 
     <div class="sec">
@@ -157,6 +158,8 @@ $('#q').addEventListener('input',()=>{clearTimeout(tmr);tmr=setTimeout(doSearch,
 function cur(){const a=parseFloat($('#lat').value),b=parseFloat($('#lon').value);if(isNaN(a)||isNaN(b))return null;if(a<-90||a>90||b<-180||b>180)return 'range';return[a,b];}
 $('#b-set').onclick=async()=>{const p=cur();if(!p){toast('請先選地點或輸入座標',false);return;}if(p==='range'){toast('座標超出範圍',false);return;}
   const r=await api('/api/set',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({lat:p[0],lon:p[1],label:pickedLabel||(p[0]+','+p[1])})});toast(r.ok?'已送出位置（請在手機地圖確認）':('失敗：'+(r.error||'')),r.ok);refresh();loadBM();};
+api('/api/settings').then(s=>{$('#restore-exit').checked=s.restore_on_exit;});
+$('#restore-exit').onchange=async e=>{const v=e.target.checked,r=await api('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({restore_on_exit:v})});if(!r.ok){e.target.checked=!v;}toast(r.ok?(v?'關閉程式時會恢復真實位置':'關閉程式後保留模擬位置'):(r.error||'設定失敗'),r.ok);};
 $('#b-clear').onclick=async()=>{const r=await api('/api/clear',{method:'POST'});toast(r.ok?'已清除，恢復真實 GPS':(r.error||'清除失敗'),r.ok);refresh();};
 $('#b-star').onclick=async()=>{const p=cur();if(!p||p==='range'){toast('請先選一個地點',false);return;}const name=prompt('書籤名稱：',pickedLabel||'');if(!name)return;
   await api('/api/bookmarks/add',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,lat:p[0],lon:p[1]})});toast('已加書籤：'+name);loadBM();};

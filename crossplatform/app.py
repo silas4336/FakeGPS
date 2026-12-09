@@ -43,6 +43,8 @@ STATE_DIR.mkdir(exist_ok=True)
 BOOKMARKS = STATE_DIR / "bookmarks.json"
 RECENTS = STATE_DIR / "recents.json"
 ROUTE_GPX = STATE_DIR / "route.gpx"
+SETTINGS = STATE_DIR / "settings.json"
+SETTINGS_DEFAULT = {"restore_on_exit": True}  # 關程式時清掉模擬位置，手機回到真實 GPS
 IS_WIN = platform.system() == "Windows"
 # pymobiledevice3 子程序呼叫前綴：script 走 `-m`，frozen .exe 走自我分派 sentinel
 PMD3 = ([sys.executable, "__pmd3__"] if getattr(sys, "frozen", False)
@@ -481,8 +483,17 @@ def tunnel_lost():
 
 def shutdown():
     """關伺服器時收掉子程序。原本 Ctrl+C 後 tunnel（佔著 TUN 介面）和模擬程序都還在背景跑，
-    下次開程式連線會撞到舊的 tunnel，只能去工作管理員砍"""
-    stop_sim()
+    下次開程式連線會撞到舊的 tunnel，只能去工作管理員砍。
+    設定 restore_on_exit 開著（預設）時，先趁 tunnel 還在清掉模擬位置；不然關程式後手機會一直停在假位置。
+    回傳清除結果（沒清就是 None），清除失敗只印出來，照樣把子程序收掉。"""
+    restored = None
+    with _sim_lock:
+        if load_settings()["restore_on_exit"] and _tunnel["host"]:
+            restored = _clear_location()
+            if not restored["ok"]:
+                print("關閉時恢復真實位置失敗：" + restored["error"])
+        else:
+            stop_sim()
     p = _tunnel["proc"]
     if proc_alive(p):
         p.terminate()
@@ -492,6 +503,7 @@ def shutdown():
             p.kill()
             p.wait()
     _tunnel.update(proc=None, host=None, port=None, step=None, mounted=False)
+    return restored
 
 
 def status():
@@ -534,6 +546,31 @@ def jsave(path, data):
     except BaseException:
         tmp.unlink(missing_ok=True)  # 原檔沒動；寫一半的暫存檔不留
         raise
+
+
+def load_settings():
+    """讀設定；檔案不在、壞掉、型別不對的項目都用預設值（只認布林，"false" 字串不算關掉）"""
+    try:
+        data = json.loads(Path(SETTINGS).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    return {k: data[k] if isinstance(data.get(k), bool) else v for k, v in SETTINGS_DEFAULT.items()}
+
+
+def save_settings(b):
+    """只收已知、型別正確的項目；未知或型別錯的直接擋掉，不寫進檔案"""
+    cur = load_settings()
+    for k, v in b.items():
+        if k not in SETTINGS_DEFAULT:
+            raise ValueError(f"不認得的設定：{k}")
+        if not isinstance(v, bool):
+            raise ValueError(f"設定 {k} 要是 true／false")
+        cur[k] = v
+    with _store_lock:
+        jsave(SETTINGS, cur)
+    return {"ok": True, "settings": cur}
 
 
 def label(v, required=False):
@@ -613,6 +650,8 @@ class H(BaseHTTPRequestHandler):
             return self._send(200, status())
         if u.path == "/api/bookmarks":
             return self._send(200, {"bookmarks": jload(BOOKMARKS), "recents": jload(RECENTS)})
+        if u.path == "/api/settings":
+            return self._send(200, load_settings())
         if u.path == "/api/search":
             q = urllib.parse.parse_qs(u.query).get("q", [""])[0]
             return self._send(200, {"results": geocode(q) if q.strip() else []})
@@ -644,6 +683,8 @@ class H(BaseHTTPRequestHandler):
                 return self._send(200, r)
             if u.path == "/api/clear":
                 return self._send(200, clear_location())
+            if u.path == "/api/settings":
+                return self._send(200, save_settings(b))
             if u.path == "/api/stop":
                 stop_sim()
                 return self._send(200, {"ok": True})

@@ -10,6 +10,21 @@ from unittest import mock
 
 import app
 
+_SETTINGS_TMP = None
+
+
+def setUpModule():
+    # 設定檔改指到暫存資料夾：測試不讀也不寫使用者真正的 ~/.fakegps/settings.json
+    global _SETTINGS_TMP
+    import tempfile
+    _SETTINGS_TMP = mock.patch.object(app, "SETTINGS", Path(tempfile.mkdtemp()) / "settings.json")
+    _SETTINGS_TMP.start()
+
+
+def tearDownModule():
+    _SETTINGS_TMP.stop()
+
+
 LAT0, LON0 = 25.0, 121.5
 LAT1 = 25.001  # 往北 0.001 度 ≈ 111.19 m
 
@@ -419,6 +434,93 @@ class ClearLocationTest(unittest.TestCase):
         self.assertEqual(run.call_args.args[0][:4], ["developer", "dvt", "simulate-location", "clear"])
 
 
+class SettingsTest(unittest.TestCase):
+    def tearDown(self):
+        app.SETTINGS.unlink(missing_ok=True)
+
+    def test_missing_or_broken_file_uses_defaults(self):
+        self.assertEqual(app.load_settings(), {"restore_on_exit": True})
+        for text in ("{壞掉", "[]", '"x"', '{"restore_on_exit": "false"}', '{"restore_on_exit": 0}'):
+            app.SETTINGS.write_text(text, encoding="utf-8")
+            self.assertEqual(app.load_settings(), {"restore_on_exit": True}, text)
+
+    def test_save_and_reload(self):
+        self.assertEqual(app.save_settings({"restore_on_exit": False}),
+                         {"ok": True, "settings": {"restore_on_exit": False}})
+        self.assertEqual(app.load_settings(), {"restore_on_exit": False})
+
+    def test_rejects_unknown_key_and_non_bool(self):
+        for b in ({"other": True}, {"restore_on_exit": "no"}, {"restore_on_exit": 1}):
+            with self.assertRaises(ValueError):
+                app.save_settings(b)
+        self.assertFalse(app.SETTINGS.exists())
+
+
+@mock.patch.dict(os.environ, {"PYTHONPATH": FAKE})
+class ShutdownRestoreTest(unittest.TestCase):
+    """關程式時恢復真實位置：預設開，關掉就不清；清除失敗也要把子程序收掉。"""
+
+    def tearDown(self):
+        # 類別上的 patch.dict 不涵蓋 tearDown：這裡也要用假 pymobiledevice3，關閉時的清除才不會去叫真的
+        with mock.patch.dict(os.environ, {"PYTHONPATH": FAKE}):
+            app.shutdown()
+        app._last.update(lat=None, lon=None)
+        app.SETTINGS.unlink(missing_ok=True)
+
+    def connect_and_set(self):
+        self.assertTrue(app.start_tunnel()["ok"])
+        self.assertTrue(app.set_location(LAT0, LON0)["ok"])
+        return app._tunnel["proc"], app._sim["proc"]
+
+    def clear_calls(self, run):
+        return [c for c in run.call_args_list if c.args[0][:4] == ["developer", "dvt", "simulate-location", "clear"]]
+
+    def test_default_clears_location_before_closing_tunnel(self):
+        tunnel, sim = self.connect_and_set()
+        seen = []
+        real = app.run
+
+        def spy(args, timeout=90):
+            seen.append(app.proc_alive(tunnel))  # 清除時 tunnel 必須還活著，不然送不出去
+            return real(args, timeout)
+
+        with mock.patch.object(app, "run", side_effect=spy) as run:
+            self.assertEqual(app.shutdown(), {"ok": True})
+        self.assertEqual(len(self.clear_calls(run)), 1)
+        self.assertEqual(seen, [True])
+        self.assertIsNotNone(tunnel.poll())
+        self.assertIsNotNone(sim.poll())
+
+    def test_disabled_keeps_simulated_location(self):
+        app.save_settings({"restore_on_exit": False})
+        tunnel, sim = self.connect_and_set()
+        with mock.patch.object(app, "run") as run:
+            self.assertIsNone(app.shutdown())
+        run.assert_not_called()
+        self.assertIsNotNone(tunnel.poll())
+        self.assertIsNotNone(sim.poll())
+
+    def test_without_tunnel_nothing_to_clear(self):
+        with mock.patch.object(app, "run") as run:
+            self.assertIsNone(app.shutdown())
+        run.assert_not_called()
+
+    def test_failed_clear_still_stops_everything(self):
+        tunnel, sim = self.connect_and_set()
+        import contextlib
+        import io
+        out = io.StringIO()
+        with mock.patch.object(app, "run", return_value=(1, "", "ConnectionResetError")), contextlib.redirect_stdout(out):
+            r = app.shutdown()
+        self.assertIn("關閉時恢復真實位置失敗", out.getvalue())
+        self.assertFalse(r["ok"])
+        self.assertIn("清除位置失敗", r["error"])
+        self.assertIsNotNone(tunnel.poll())
+        self.assertIsNotNone(sim.poll())
+        self.assertIsNone(app._tunnel["proc"])
+        self.assertFalse(app.tunnel_ready())
+
+
 class TunnelLockTest(unittest.TestCase):
     def test_second_connect_while_connecting_is_rejected(self):
         self.assertTrue(app._tunnel_lock.acquire(blocking=False))
@@ -547,6 +649,18 @@ class LocalOnlyHttpTest(unittest.TestCase):
         self.assertEqual(len(saved), 1)
         self.assertEqual(len(saved[0]), app.NAME_MAX)
 
+    def test_settings_endpoint(self):
+        st, r = self.req("GET", "/api/settings")
+        self.assertEqual((st, r), (200, {"restore_on_exit": True}))
+        st, r = self.req("POST", "/api/settings", self.same_origin(), {"restore_on_exit": False})
+        self.assertEqual((st, r), (200, {"ok": True, "settings": {"restore_on_exit": False}}))
+        st, r = self.req("POST", "/api/settings", self.same_origin(), {"restore_on_exit": "off"})
+        self.assertFalse(r["ok"])
+        st, _ = self.req("POST", "/api/settings", {"Origin": "https://evil.example"}, {"restore_on_exit": True})
+        self.assertEqual(st, 403)
+        self.assertEqual(self.req("GET", "/api/settings")[1], {"restore_on_exit": False})
+        app.SETTINGS.unlink()
+
     def test_non_object_body_is_a_clear_error(self):
         st, r = self.req("POST", "/api/bookmarks/add", self.same_origin(), [1, 2, 3])
         self.assertEqual(st, 200)
@@ -593,7 +707,9 @@ class SimLifecycleWithFakeTest(unittest.TestCase):
     """模擬程序／tunnel 的生命週期：連點不留孤兒程序、關程式會收乾淨。"""
 
     def tearDown(self):
-        app.shutdown()
+        # 類別上的 patch.dict 不涵蓋 tearDown：這裡也要用假 pymobiledevice3，關閉時的清除才不會去叫真的
+        with mock.patch.dict(os.environ, {"PYTHONPATH": FAKE}):
+            app.shutdown()
         app._last.update(lat=None, lon=None)
 
     def test_rapid_sets_leave_exactly_one_sim_process(self):
