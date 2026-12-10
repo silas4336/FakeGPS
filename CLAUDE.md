@@ -69,7 +69,7 @@ python -m pymobiledevice3 developer dvt simulate-location set --rsd <HOST> <PORT
 | `run.bat` / `run.sh` | 提權啟動器 |
 | `requirements.txt` | `pymobiledevice3`（鎖版本） |
 | `test_app.py` | 單元測試（只用標準庫）：`cd crossplatform && py -m unittest`，改完必跑 |
-| `devtools/` | 假 pymobiledevice3 與 `fake_server.py`，沒有 iPhone 也能開 UI |
+| `devtools/` | 假 pymobiledevice3 與 `fake_server.py`，沒有 iPhone 也能開 UI；`py devtools/ui_check.py` 無頭瀏覽器實測（XSS、連按路線、斷線重連、0 console error、0 殘留程序；要本機已有的 Python playwright，不列入依賴） |
 
 架構與資料流見 `docs/architecture.md`。
 

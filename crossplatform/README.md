@@ -77,6 +77,6 @@ On macOS you likely want the native app instead — see the main README.
 | `run.bat` / `run.sh` | Elevated launchers |
 | `requirements.txt` | Python deps (pinned `pymobiledevice3`) |
 | `test_app.py` | Unit tests, stdlib only: `cd crossplatform && py -m unittest` |
-| `devtools/` | Fake `pymobiledevice3` + `fake_server.py` to run the UI without an iPhone |
+| `devtools/` | Fake `pymobiledevice3` + `fake_server.py` to run the UI without an iPhone; `py devtools/ui_check.py` runs an offline headless-browser check (needs a locally installed Python playwright, not a dependency) |
 
 Architecture and data flow: [`../docs/architecture.md`](../docs/architecture.md).
