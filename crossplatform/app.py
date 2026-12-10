@@ -453,10 +453,17 @@ def _play_route(coords, mps):
     ROUTE_GPX.write_text(make_gpx(coords, mps, pts=pts), encoding="utf-8")
     stop_sim()
     _spawn_sim(_device_cmds(_tunnel["host"], _tunnel["port"], gpx=ROUTE_GPX)["play"])
-    _sim.update(started=time.time(), duration=len(pts) - 1, path=pts)
+    # monotonic：系統校時（NTP、手動改時間）往回跳時，原本 time.time() 相減會變負數，
+    # 中途停下取 path[負數] 會跳到終點附近，status 的已走秒數也會是負的（12/10 r5）
+    _sim.update(started=time.monotonic(), duration=len(pts) - 1, path=pts)
     _last.update(lat=pts[-1][0], lon=pts[-1][1])
     return {"ok": True, "path": pts, "distance_m": round(total), "duration_s": len(pts) - 1,
             "truncated": truncated}
+
+
+def route_index(started, n):
+    """路線開始後走到第幾個點（每秒一點），夾在 [0, n-1]"""
+    return max(0, min(int(time.monotonic() - started), n - 1))
 
 
 def stop_sim():
@@ -473,7 +480,7 @@ def _stop_sim():
             _sim["proc"].kill()
             _sim["proc"].wait()
         if _sim.get("path"):  # 路線中途停下：最近位置是當下走到的點，不是終點
-            p = _sim["path"][min(int(time.time() - _sim["started"]), len(_sim["path"]) - 1)]
+            p = _sim["path"][route_index(_sim["started"], len(_sim["path"]))]
             _last.update(lat=p[0], lon=p[1])
     if _sim["err"]:
         _sim["err"].close()
@@ -550,7 +557,8 @@ def status():
         "simulating": bool(proc_alive(_sim["proc"])),
         "step": _tunnel["step"],
         "last": _last if _last["lat"] is not None else None,
-        "route_elapsed": round(time.time() - _sim["started"]) if _sim["started"] and proc_alive(_sim["proc"]) else None,
+        "route_elapsed": (round(max(0.0, time.monotonic() - _sim["started"]))
+                          if _sim["started"] is not None and proc_alive(_sim["proc"]) else None),
         "route_duration": _sim["duration"] if proc_alive(_sim["proc"]) else None,
     }
 
@@ -599,13 +607,19 @@ def _backup_corrupt(path, raw):
         print(f"備份讀不懂的 {path.name} 失敗：{e}")
 
 
-def jload(path):
+def jload(path, strict=False):
     """書籤／最近使用是清單；檔案壞掉或被改成別的型別（例如 {}）都當成空的，不讓後面的迴圈出錯。
-    記事本存檔會加 BOM，照樣讀得懂；讀不懂的檔案先備份再當成空的"""
+    記事本存檔會加 BOM，照樣讀得懂；讀不懂的檔案先備份再當成空的。
+    strict：要「讀 → 改 → 寫」的呼叫者用。檔案存在但暫時讀不到（防毒或別的程式佔著、權限）時丟 OSError，
+    不能當成空清單：原本下一步存檔就只剩新加的那一筆，整份書籤被蓋掉（12/10 r5）。檔案不存在仍回 []"""
     path = Path(path)
     try:
         raw = path.read_bytes()
+    except FileNotFoundError:
+        return []
     except OSError:
+        if strict:
+            raise
         return []
     try:
         data = json.loads(raw.decode("utf-8-sig"))
@@ -621,39 +635,68 @@ def jload(path):
     return items
 
 
+JSAVE_RETRIES = 20  # × 0.05 秒 ≈ 1 秒
+
+
 def jsave(path, data):
     """先寫暫存檔再換掉：寫到一半當掉的話，jload 讀到壞檔會當成空清單，下一次存書籤就把全部書籤蓋掉"""
     path = Path(path)
     tmp = path.with_name(f"{path.name}.{os.getpid()}-{threading.get_ident()}.tmp")
     try:
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, path)
+        for n in range(JSAVE_RETRIES):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:  # Windows：別的程序（網頁 GET、防毒、記事本）正開著原檔讀，replace 會被拒；等一下再試
+                if n == JSAVE_RETRIES - 1:
+                    raise
+                time.sleep(0.05)
     except BaseException:
         tmp.unlink(missing_ok=True)  # 原檔沒動；寫一半的暫存檔不留
         raise
 
 
+def _settings_file(strict=False):
+    """設定檔原本的物件（含這版不認得的欄位）。壞掉或不是物件先備份一份 .corrupt-* 再當成 {}，
+    跟書籤一樣：存檔前留得住手改壞的內容。strict 同 jload：檔案在但讀不到時丟 OSError，不要拿 {} 去覆蓋"""
+    path = Path(SETTINGS)
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return {}
+    except OSError:
+        if strict:
+            raise
+        return {}
+    try:
+        data = json.loads(raw.decode("utf-8-sig"))  # 記事本存的 BOM 也要讀得懂
+    except ValueError:
+        _backup_corrupt(path, raw)
+        return {}
+    if not isinstance(data, dict):
+        _backup_corrupt(path, raw)
+        return {}
+    return data
+
+
 def load_settings():
     """讀設定；檔案不在、壞掉、型別不對的項目都用預設值（只認布林，"false" 字串不算關掉）"""
-    try:
-        data = json.loads(Path(SETTINGS).read_text(encoding="utf-8-sig"))  # 記事本存的 BOM 也要讀得懂
-    except (OSError, ValueError):
-        data = {}
-    if not isinstance(data, dict):
-        data = {}
+    data = _settings_file()
     return {k: data[k] if isinstance(data.get(k), bool) else v for k, v in SETTINGS_DEFAULT.items()}
 
 
 def save_settings(b):
-    """只收已知、型別正確的項目；未知或型別錯的直接擋掉，不寫進檔案"""
-    cur = load_settings()
+    """只收已知、型別正確的項目；未知或型別錯的直接擋掉，不寫進檔案（檔案裡原本不認得的欄位存檔時也丟掉，8cfe912）"""
     for k, v in b.items():
         if k not in SETTINGS_DEFAULT:
             raise ValueError(f"不認得的設定：{k}")
         if not isinstance(v, bool):
             raise ValueError(f"設定 {k} 要是 true／false")
-        cur[k] = v
-    with _store_lock:
+    with _store_lock:  # 讀 → 改 → 寫整段鎖住：兩個請求同時存不會互相蓋掉
+        raw = _settings_file(strict=True)
+        cur = {k: raw[k] if isinstance(raw.get(k), bool) else v for k, v in SETTINGS_DEFAULT.items()}
+        cur.update(b)
         jsave(SETTINGS, cur)
     return {"ok": True, "settings": cur}
 
@@ -737,9 +780,13 @@ class H(BaseHTTPRequestHandler):
         if u.path == "/api/status":
             return self._send(200, status())
         if u.path == "/api/bookmarks":
-            return self._send(200, {"bookmarks": jload(BOOKMARKS), "recents": jload(RECENTS)})
+            with _store_lock:  # 跟寫入排隊：Windows 上讀的時候開著檔，寫入的 os.replace 會被拒
+                data = {"bookmarks": jload(BOOKMARKS), "recents": jload(RECENTS)}
+            return self._send(200, data)
         if u.path == "/api/settings":
-            return self._send(200, load_settings())
+            with _store_lock:
+                data = load_settings()
+            return self._send(200, data)
         if u.path == "/api/search":
             q = urllib.parse.parse_qs(u.query).get("q", [""])[0]
             return self._send(200, {"results": geocode(q) if q.strip() else []})
@@ -763,11 +810,15 @@ class H(BaseHTTPRequestHandler):
                 lat, lon = coord(b, "lat", "lon")
                 r = set_location(lat, lon)
                 if r.get("ok") and not b.get("nudge"):  # 搖桿微調不灌爆「最近使用」
-                    with _store_lock:
-                        rec = jload(RECENTS)
-                        rec = [x for x in rec if abs(x["lat"]-lat) > 1e-5 or abs(x["lon"]-lon) > 1e-5]
-                        rec.insert(0, {"name": label(b.get("label")), "lat": lat, "lon": lon})
-                        jsave(RECENTS, rec[:12])
+                    try:
+                        with _store_lock:
+                            rec = jload(RECENTS, strict=True)
+                            rec = [x for x in rec if abs(x["lat"]-lat) > 1e-5 or abs(x["lon"]-lon) > 1e-5]
+                            rec.insert(0, {"name": label(b.get("label")), "lat": lat, "lon": lon})
+                            jsave(RECENTS, rec[:12])
+                    except OSError as e:  # 位置已經設好：最近使用讀寫不了只少記一筆，不能回報「設定失敗」也不能蓋掉舊紀錄
+                        print(f"最近使用存不了（{e}），這次不記")
+                        r = {**r, "recents_saved": False}
                 return self._send(200, r)
             if u.path == "/api/clear":
                 return self._send(200, clear_location())
@@ -789,14 +840,14 @@ class H(BaseHTTPRequestHandler):
             if u.path == "/api/bookmarks/add":
                 name, (lat, lon) = label(b.get("name"), required=True), coord(b, "lat", "lon")
                 with _store_lock:
-                    bm = [x for x in jload(BOOKMARKS) if x["name"] != name]
+                    bm = [x for x in jload(BOOKMARKS, strict=True) if x["name"] != name]
                     bm.append({"name": name, "lat": lat, "lon": lon})
                     jsave(BOOKMARKS, bm)
                 return self._send(200, {"ok": True})
             if u.path == "/api/bookmarks/del":
                 name = b.get("name")  # 刪除照原樣比對：舊檔裡可能有沒去空白的名稱
                 with _store_lock:
-                    bm = jload(BOOKMARKS)
+                    bm = jload(BOOKMARKS, strict=True)
                     keep = [x for x in bm if x["name"] != name]
                     if len(keep) != len(bm):  # 刪不存在的名稱：不重寫檔案，回 removed=0 讓前端分得出來
                         jsave(BOOKMARKS, keep)
