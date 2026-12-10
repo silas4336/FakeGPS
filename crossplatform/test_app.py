@@ -414,9 +414,12 @@ class ClearLocationTest(unittest.TestCase):
     def tearDown(self):
         app._tunnel.update(proc=None, host=None, port=None, step=None, mounted=False)
 
-    def test_without_tunnel_is_noop_ok(self):
+    def test_without_tunnel_is_not_reported_as_restored(self):
+        # 原本回 ok，畫面顯示「已清除，恢復真實 GPS」，其實沒連線、什麼都沒送（12/10 r6）
         with mock.patch.object(app, "run") as run:
-            self.assertEqual(app.clear_location(), {"ok": True})
+            r = app.clear_location()
+        self.assertFalse(r["ok"])
+        self.assertIn("請先連線", r["error"])
         run.assert_not_called()
 
     def test_failed_clear_is_reported(self):

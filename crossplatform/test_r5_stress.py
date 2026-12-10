@@ -1,6 +1,7 @@
 """2026-12-10 第五輪：長時間路線精度、並發 HTTP 狀態一致性、設定／書籤 schema 演進相容性。
 只用標準庫、不接手機、不開 pymobiledevice3（模擬子程序換成假的）、不連網（路線服務換成直線）。
 執行：cd crossplatform && py -m unittest test_r5_stress -v"""
+import http.client
 import json
 import math
 import os
@@ -400,7 +401,8 @@ class StoreFailureTest(unittest.TestCase):
         h = app.H.__new__(app.H)
         raw = json.dumps(body).encode()
         h.command, h.path = "POST", path
-        h.headers = {"Content-Length": str(len(raw))}
+        h.headers = http.client.HTTPMessage()  # 跟真的 handler 同型別（有 get_all）
+        h.headers["Content-Length"] = str(len(raw))
         h.rfile = types.SimpleNamespace(read=lambda n: raw[:n])
         out = {}
         h._local_only = lambda: True

@@ -33,6 +33,9 @@ from pathlib import Path
 if getattr(sys, "frozen", False) and len(sys.argv) > 1 and sys.argv[1] == "__pmd3__":
     import runpy
     sys.argv = ["pymobiledevice3", *sys.argv[2:]]
+    for _s in (sys.stdout, sys.stderr):  # 凍結的 exe 不看 PYTHONIOENCODING，在這裡改（原因見 child_env）
+        if _s is not None:
+            _s.reconfigure(encoding="utf-8")
     runpy.run_module("pymobiledevice3", run_name="__main__", alter_sys=True)
     sys.exit(0)
 
@@ -64,10 +67,16 @@ NAME_MAX = 80
 
 
 # ───────── shell ─────────
+def child_env():
+    """pymobiledevice3 子程序一律輸出 UTF-8。繁中 Windows 預設 cp950：手機名稱有 emoji 時會被寫成 \\U0001f4f1，
+    不是合法 JSON，detect_devices 解不開，畫面永遠是「未偵測到手機」（12/10 r6）"""
+    return {**os.environ, "PYTHONIOENCODING": "utf-8"}
+
+
 def run(args, timeout=90):
     try:
-        p = subprocess.run(pmd3(*args),
-                           capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(pmd3(*args), capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           env=child_env(), timeout=timeout)
         return p.returncode, p.stdout, p.stderr
     except Exception as e:  # noqa: BLE001
         return 1, "", str(e)
@@ -89,12 +98,17 @@ def detect_devices():
 
 DEVICE_TTL = 15  # 秒；status 輪詢最多這麼久才重跑一次 usbmux list
 _dev = {"list": [], "at": None, "udid": None}  # udid：使用者選的裝置，None＝第一台
+_dev_lock = threading.Lock()
 
 
 def device(fresh=False):
-    """回傳選定（或第一台）裝置。快取偵測結果，避免每次輪詢都開一個 pymobiledevice3 子程序。"""
-    if fresh or _dev["at"] is None or time.monotonic() - _dev["at"] > DEVICE_TTL:
-        _dev.update(list=detect_devices(), at=time.monotonic())
+    """回傳選定（或第一台）裝置。快取偵測結果，避免每次輪詢都開一個 pymobiledevice3 子程序。
+    同時只讓一個請求去偵測，其他輪詢先用舊結果：連線中每 0.7 秒輪詢一次，偵測慢或卡住（最久 90 秒）時
+    原本每次輪詢都再開一個子程序，越疊越多"""
+    if fresh or ((_dev["at"] is None or time.monotonic() - _dev["at"] > DEVICE_TTL) and not _dev_lock.locked()):
+        with _dev_lock:
+            if fresh or _dev["at"] is None or time.monotonic() - _dev["at"] > DEVICE_TTL:
+                _dev.update(list=detect_devices(), at=time.monotonic())
     devs = _dev["list"]
     return next((d for d in devs if d["udid"] == _dev["udid"]), devs[0] if devs else None)
 
@@ -178,8 +192,9 @@ def route_coords(start, end, mode):
             coords = _curl_json(url)["routes"][0]["geometry"]["coordinates"]  # [lon,lat]
         except Exception:  # noqa: BLE001  服務掛了／格式不對：換下一個
             continue
-        if len(coords) >= 2 and all(_valid_lonlat(c) for c in coords):  # 空路線送進 gpx_points 會 IndexError；
-            return [(float(c[1]), float(c[0])) for c in coords]  # 壞點（字串、null、NaN、超出範圍）整條不用，換下一個
+        # 空路線送進 gpx_points 會 IndexError；不是清單（null）或有壞點（字串、null、NaN、超出範圍）整條不用，換下一個
+        if isinstance(coords, list) and len(coords) >= 2 and all(_valid_lonlat(c) for c in coords):
+            return [(float(c[1]), float(c[0])) for c in coords]
     return [tuple(start), tuple(end)]
 
 
@@ -380,7 +395,11 @@ def _start_tunnel():
         _tunnel["step"] = "tunnel"
         outputs, why = [], None
         for cmd in _tunnel_cmds(dev["udid"]):
-            proc = subprocess.Popen(pmd3(*cmd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            # 自己一個 process group：Windows 按 Ctrl+C 會送給同一個主控台的所有程序，tunnel 會比 shutdown() 先死，
+            # 「關閉時恢復真實位置」就送不出去，手機一直停在假位置（12/10 r6 實測）
+            proc = subprocess.Popen(pmd3(*cmd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                    encoding="utf-8", errors="replace", env=child_env(),
+                                    creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
             _tunnel.update(proc=proc, host=None, mounted=False, tail=collections.deque(maxlen=TUNNEL_TAIL))
             rsd, lines, why = wait_for_rsd(proc, TUNNEL_TIMEOUT, _tunnel["tail"])
             if rsd:
@@ -388,6 +407,8 @@ def _start_tunnel():
             if proc_alive(proc):
                 proc.kill()
             proc.wait()  # 收掉子程序，不留殭屍
+            if _tunnel["proc"] is not proc:  # 連線中途關程式：shutdown() 收掉的，不能再開下一種，會變成孤兒
+                return _fail("tunnel", "程式正在關閉，已取消連線")
             outputs.append("$ pymobiledevice3 " + " ".join(cmd) + "\n" + "\n".join(lines))
         if not rsd:
             out = "\n\n".join(outputs)
@@ -430,7 +451,7 @@ def _set_location(lat, lon):
 
 def _spawn_sim(cmd):
     err = tempfile.TemporaryFile()  # 不用 PIPE：長駐程序輸出多時 pipe 會塞住
-    _sim["proc"], _sim["err"] = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=err), err
+    _sim["proc"], _sim["err"] = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=err, env=child_env()), err
     return _sim["proc"]
 
 
@@ -441,8 +462,14 @@ def _sim_error():
     return _sim["err"].read().decode("utf-8", "replace").strip()
 
 
-def play_route(coords, mps):
+_route = {"gen": 0}  # 按停止／清除就加一：查路線最久要 30 秒，這段期間按了清除，查完不能再開始移動
+
+
+def play_route(coords, mps, gen=None):
+    """gen：開始查路線時的 _route["gen"]；查完已經變了就不送"""
     with _sim_lock:
+        if gen is not None and gen != _route["gen"]:
+            return {"ok": False, "error": "查路線時按了停止或清除，這條路線沒有送出"}
         return _play_route(coords, mps)
 
 
@@ -464,6 +491,15 @@ def _play_route(coords, mps):
 def route_index(started, n):
     """路線開始後走到第幾個點（每秒一點），夾在 [0, n-1]"""
     return max(0, min(int(time.monotonic() - started), n - 1))
+
+
+def current_pos():
+    """路線的預設起點：路線播放中是現在走到的點。_last 在路線一開始就寫成終點，
+    直接拿來用的話，走到一半改去別處會先瞬移到舊終點再出發"""
+    sim = dict(_sim)
+    if sim.get("path") and proc_alive(sim["proc"]):
+        return tuple(sim["path"][route_index(sim["started"], len(sim["path"]))])
+    return _last["lat"], _last["lon"]
 
 
 def stop_sim():
@@ -488,14 +524,17 @@ def _stop_sim():
 
 
 def clear_location():
+    _route["gen"] += 1
     with _sim_lock:
         return _clear_location()
 
 
 def _clear_location():
     stop_sim()
-    if not _tunnel["host"]:
-        return {"ok": True}
+    if not _tunnel["host"]:  # 原本回 ok，畫面顯示「已恢復真實 GPS」，其實什麼都沒送（手機可能還停在上次的假位置）
+        return {"ok": False, "error": "還沒連線手機，沒辦法清除：請先連線再按一次"}
+    if tunnel_lost():  # 送不到手機；照樣跑會佔著鎖等 run() 逾時（最多 90 秒），期間連重新連線都卡住
+        return {"ok": False, "error": "清除位置失敗，連線已中斷：請重新連線後再清除"}
     rc, out, err = run(rsd_args(["clear"]))
     if rc != 0:  # 原本不看結果一律回 ok，手機其實還停在假位置
         detail = (out + err).strip()
@@ -520,25 +559,28 @@ def shutdown():
     設定 restore_on_exit 開著（預設）時，先趁 tunnel 還在清掉模擬位置；不然關程式後手機會一直停在假位置。
     回傳清除結果（沒清就是 None），清除失敗只印出來，照樣把子程序收掉；tunnel 已經斷了就不送清除，直接回報失敗。"""
     restored = None
-    with _sim_lock:
-        restore = load_settings()["restore_on_exit"] and _tunnel["host"]
-        if restore and proc_alive(_tunnel["proc"]):
-            restored = _clear_location()
-        else:
-            stop_sim()
-            if restore:  # tunnel 已經斷了：清除指令送不到手機，照樣跑只會等 run() 逾時（最多 90 秒）才失敗
-                restored = {"ok": False, "error": "tunnel 已中斷，沒辦法恢復真實位置：重新連線後按清除，或重開手機的定位 app"}
-        if restored and not restored["ok"]:
-            print("關閉時恢復真實位置失敗：" + restored["error"])
-    p = _tunnel["proc"]
-    if proc_alive(p):
-        p.terminate()
-        try:
-            p.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            p.kill()
-            p.wait()
-    _tunnel.update(proc=None, host=None, port=None, step=None, mounted=False)
+    try:
+        with _sim_lock:
+            restore = load_settings()["restore_on_exit"] and _tunnel["host"]
+            if restore and proc_alive(_tunnel["proc"]):
+                restored = _clear_location()
+            else:
+                stop_sim()
+                if restore:  # tunnel 已經斷了：清除指令送不到手機，照樣跑只會等 run() 逾時（最多 90 秒）才失敗
+                    restored = {"ok": False, "error": "tunnel 已中斷，沒辦法恢復真實位置：重新連線後按清除，或重開手機的定位 app"}
+            if restored and not restored["ok"]:
+                print("關閉時恢復真實位置失敗：" + restored["error"])
+    finally:  # 恢復到一半又按一次 Ctrl+C 也要收掉 tunnel：它收不到 Ctrl+C，不收就一直留在背景
+        p = _tunnel["proc"]
+        # 先清掉紀錄再收：連線中的執行緒看到 proc 換了，就不會接著開下一種 tunnel
+        _tunnel.update(proc=None, host=None, port=None, step=None, mounted=False)
+        if proc_alive(p):
+            p.terminate()
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()
     return restored
 
 
@@ -704,6 +746,8 @@ def save_settings(b):
 def label(v, required=False):
     """書籤名稱／最近使用標籤：只收字串、去頭尾空白、最多 NAME_MAX 字（原本什麼型別都存進檔案）"""
     if isinstance(v, str):  # 控制字元（換行、NUL、ESC…）換成空白：清單顯示錯亂、匯出時也不是合法 XML 字元
+        # 落單的 surrogate（JSON 的 "\ud800"）存檔時 UnicodeEncodeError：位置明明設好了卻回報失敗（12/10 r6）
+        v = v.encode("utf-8", "replace").decode("utf-8")
         v = "".join(" " if ord(c) < 32 or 127 <= ord(c) < 160 else c for c in v)
     if not isinstance(v, str) or (required and not v.strip()):
         if required:
@@ -725,6 +769,8 @@ def coord(b, klat, klon):
 
 # ───────── HTTP ─────────
 class H(BaseHTTPRequestHandler):
+    timeout = 30  # 只管 socket 收送：宣稱的 body 沒送完就不動的連線，原本會永遠佔住一條執行緒
+
     def log_message(self, *a):
         pass
 
@@ -734,13 +780,15 @@ class H(BaseHTTPRequestHandler):
         port = self.server.server_address[1]
         allowed = {f"127.0.0.1:{port}", f"localhost:{port}"}
         origin = self.headers.get("Origin")
-        host_ok = (self.headers.get("Host") or "").lower() in allowed
+        # 重複的 Host／Origin 只看第一個會被夾帶，一律拒絕
+        single = all(len(self.headers.get_all(k, [])) <= 1 for k in ("Host", "Origin"))
+        host_ok = single and (self.headers.get("Host") or "").lower() in allowed
         if origin is None:
             # 瀏覽器的 fetch POST 一定帶 Origin；沒帶的 POST 只接受瀏覽器標明同源的
             origin_ok = self.command != "POST" or self.headers.get("Sec-Fetch-Site") == "same-origin"
         else:
-            o = urllib.parse.urlparse(origin.lower())
-            origin_ok = o.scheme == "http" and o.netloc in allowed
+            # 直接比整串：urlparse 遇到 "http://[::1" 這種壞網址會 ValueError，連線直接斷掉、沒有回應
+            origin_ok = origin.lower() in {f"http://{h}" for h in allowed}
         if host_ok and origin_ok:
             return True
         self._send(403, {"ok": False, "error": "forbidden"})
@@ -749,7 +797,7 @@ class H(BaseHTTPRequestHandler):
     def _send(self, code, body, ctype="application/json"):
         if isinstance(body, (dict, list)):
             body = json.dumps(body, ensure_ascii=False)
-        data = body.encode("utf-8")
+        data = body.encode("utf-8", "replace")  # 手改過的檔案裡可能有落單的 surrogate
         self.send_response(code)
         self.send_header("Content-Type", ctype + "; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
@@ -757,16 +805,19 @@ class H(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def _body_size(self):
-        """Content-Length 不合法（非數字、負數、超過上限）回 None"""
+        """Content-Length 不合法（非數字、負數、超過上限、重複）或用了不支援的 Transfer-Encoding 回 None"""
+        if self.headers.get("Transfer-Encoding") is not None or len(self.headers.get_all("Content-Length", [])) > 1:
+            return None
         raw = (self.headers.get("Content-Length") or "0").strip()
         # 只收 ASCII 數字：int() 會吃 "+2"、"1_0"、全形數字，跟瀏覽器／代理的解讀不同（12/10 r3）
-        if not (raw.isascii() and raw.isdigit()):
+        # 長度也要擋：超過 4300 位數 int() 會丟 ValueError，連線直接斷掉
+        if not (raw.isascii() and raw.isdigit()) or len(raw) > 20:
             return None
         n = int(raw)
         return n if n <= MAX_BODY else None
 
     def _body(self, n):
-        b = json.loads(self.rfile.read(n).decode()) if n else {}
+        b = json.loads(self.rfile.read(n).decode("utf-8-sig")) if n else {}
         if not isinstance(b, dict):  # 例如 [] 或 "x"：原本到 b.get 才 AttributeError，訊息看不懂
             raise ValueError("請求內容要是 JSON 物件")
         return b
@@ -825,10 +876,12 @@ class H(BaseHTTPRequestHandler):
             if u.path == "/api/settings":
                 return self._send(200, save_settings(b))
             if u.path == "/api/stop":
+                _route["gen"] += 1
                 stop_sim()
                 return self._send(200, {"ok": True})
             if u.path == "/api/route":
-                start = coord(b, "slat", "slon") if b.get("slat") is not None else (_last["lat"], _last["lon"])
+                gen = _route["gen"]
+                start = coord(b, "slat", "slon") if b.get("slat") is not None else current_pos()
                 if start[0] is None:
                     return self._send(200, {"ok": False, "error": "沒有起點：先設定一次位置，或用「設為起點」"})
                 mode = b.get("mode", "walk")
@@ -836,7 +889,7 @@ class H(BaseHTTPRequestHandler):
                     mode = "walk"
                 coords = route_coords(start, coord(b, "elat", "elon"), mode)
                 mps = {"walk": 1.4, "bike": 5.5, "drive": 13.9}[mode]
-                return self._send(200, play_route(coords, mps))
+                return self._send(200, play_route(coords, mps, gen))
             if u.path == "/api/bookmarks/add":
                 name, (lat, lon) = label(b.get("name"), required=True), coord(b, "lat", "lon")
                 with _store_lock:
