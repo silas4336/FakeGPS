@@ -234,6 +234,10 @@ class ConcurrentHttpTest(unittest.TestCase):
             self.assertEqual(resp.status, 200)
             return json.load(resp)
 
+    @staticmethod
+    def route_ok_or_superseded(r):
+        return r["ok"] is True or (r["ok"] is False and r.get("superseded") is True)
+
     def storm(self, jobs, threads=16):
         """jobs：可呼叫物件清單。全部跑完（或逾時當成死鎖）回傳錯誤清單"""
         errors, lock, it = [], threading.Lock(), iter(jobs)
@@ -283,8 +287,10 @@ class ConcurrentHttpTest(unittest.TestCase):
                 lambda i=i: self.req("/api/bookmarks/add", {"name": f"新{i}", "lat": 25.0, "lon": 121.5}),
                 lambda i=i: self.req("/api/bookmarks/del", {"name": f"舊{i % 20}"}),
                 lambda lat=lat: self.assertTrue(self.req("/api/set", {"lat": lat, "lon": 121.5, "label": "x"})["ok"]),
-                lambda lat=lat: self.assertTrue(self.req("/api/route", {"slat": lat, "slon": 121.5, "elat": lat + 0.002,
-                                                                        "elon": 121.5, "mode": "walk"})["ok"]),
+                # 查路線期間別的執行緒按了停止／設定／另一條路線：這條路線照設計不送出，但必須明講是被取代，
+                # 不能是其他錯誤（12/10 r7：原本只寫 ok，停止剛好落在查路線中間時就偶發失敗）
+                lambda lat=lat: self.assertTrue(self.route_ok_or_superseded(
+                    self.req("/api/route", {"slat": lat, "slon": 121.5, "elat": lat + 0.002, "elon": 121.5, "mode": "walk"}))),
                 lambda: self.assertEqual(self.req("/api/stop", {}), {"ok": True}),
                 lambda: self.req("/api/status"),
                 lambda i=i: self.assertTrue(self.req("/api/settings", {"restore_on_exit": i % 2 == 0})["ok"]),

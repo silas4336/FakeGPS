@@ -463,13 +463,23 @@ def _sim_error():
 
 
 _route = {"gen": 0}  # 按停止／清除就加一：查路線最久要 30 秒，這段期間按了清除，查完不能再開始移動
+_gen_lock = threading.Lock()
+
+
+def bump_route_gen():
+    """有新的位置操作（停止、清除、設定位置、另一條路線）就加一，回傳新值。
+    += 不是原子操作：ThreadingHTTPServer 同時兩個請求可能拿到同一個號碼（12/10 r7）"""
+    with _gen_lock:
+        _route["gen"] += 1
+        return _route["gen"]
 
 
 def play_route(coords, mps, gen=None):
     """gen：開始查路線時的 _route["gen"]；查完已經變了就不送"""
     with _sim_lock:
         if gen is not None and gen != _route["gen"]:
-            return {"ok": False, "error": "查路線時按了停止或清除，這條路線沒有送出"}
+            return {"ok": False, "superseded": True,
+                    "error": "查路線期間有新的操作（停止、清除、設定位置或另一條路線），這條路線沒有送出"}
         return _play_route(coords, mps)
 
 
@@ -524,7 +534,7 @@ def _stop_sim():
 
 
 def clear_location():
-    _route["gen"] += 1
+    bump_route_gen()
     with _sim_lock:
         return _clear_location()
 
@@ -859,6 +869,7 @@ class H(BaseHTTPRequestHandler):
                 return self._send(200, select_device(b.get("udid")))
             if u.path == "/api/set":
                 lat, lon = coord(b, "lat", "lon")
+                bump_route_gen()  # 查路線期間改設定位置：查完的路線不能再把手機拉走
                 r = set_location(lat, lon)
                 if r.get("ok") and not b.get("nudge"):  # 搖桿微調不灌爆「最近使用」
                     try:
@@ -876,11 +887,13 @@ class H(BaseHTTPRequestHandler):
             if u.path == "/api/settings":
                 return self._send(200, save_settings(b))
             if u.path == "/api/stop":
-                _route["gen"] += 1
+                bump_route_gen()
                 stop_sim()
                 return self._send(200, {"ok": True})
             if u.path == "/api/route":
-                gen = _route["gen"]
+                # 每條新路線自己拿一個號碼：連按兩次「開始移動」時，先送出但比較晚查完的舊路線
+                # 原本會蓋掉新路線（手機走舊路線、畫面卻畫新路線）（12/10 r7）
+                gen = bump_route_gen()
                 start = coord(b, "slat", "slon") if b.get("slat") is not None else current_pos()
                 if start[0] is None:
                     return self._send(200, {"ok": False, "error": "沒有起點：先設定一次位置，或用「設為起點」"})
