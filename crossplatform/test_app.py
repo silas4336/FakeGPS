@@ -1440,3 +1440,172 @@ class ApiParamBoundaryHttpTest(MovementWithFakeTest):
         self.assertEqual(st, 404)
         st, r = self.raw("/api/nope", b"x" * 10, {"Content-Length": str(app.MAX_BODY + 1)})
         self.assertEqual(st, 400)
+
+
+class R4EdgeTest(unittest.TestCase):
+    """12/10 第四輪：GPX 合法 XML／ISO8601、路徑遍歷與非法方法、書籤名稱與刪除邊界（不接實機）"""
+
+    @classmethod
+    def setUpClass(cls):
+        import tempfile
+        import threading
+        from http.server import ThreadingHTTPServer
+        cls.tmp = Path(tempfile.mkdtemp())
+        cls.patches = [mock.patch.object(app, "BOOKMARKS", cls.tmp / "b.json"),
+                       mock.patch.object(app, "RECENTS", cls.tmp / "r.json")]
+        for p in cls.patches:
+            p.start()
+        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), app.H)
+        cls.port = cls.srv.server_port
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+        cls.srv.server_close()
+        for p in cls.patches:
+            p.stop()
+
+    def setUp(self):
+        app.BOOKMARKS.unlink(missing_ok=True)
+
+    def http(self, method, path, body=None, headers=None):
+        import http.client
+        import json
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            h = {"Origin": f"http://127.0.0.1:{self.port}", "Content-Type": "application/json", **(headers or {})}
+            c.request(method, path, body=json.dumps(body).encode() if body is not None else None, headers=h)
+            r = c.getresponse()
+            data = r.read()
+            try:
+                return r.status, json.loads(data or b"null")
+            except ValueError:
+                return r.status, data
+        finally:
+            c.close()
+
+    # ── GPX ──
+    def test_gpx_is_valid_xml_with_iso8601_utc_times(self):
+        import xml.etree.ElementTree as ET
+        from datetime import datetime, timezone
+        gpx = app.make_gpx([(LAT0, LON0), (LAT1, LON0), (-33.8688, 151.2093)][:2], 1.4)
+        root = ET.fromstring(gpx.encode("utf-8"))
+        self.assertTrue(root.tag.endswith("gpx"))
+        times = [e.text for e in root.iter() if e.tag.endswith("time")]
+        self.assertGreater(len(times), 10)
+        prev = None
+        for t in times:
+            self.assertRegex(t, r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+            d = datetime.strptime(t, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+            self.assertLess(abs(d.timestamp() - time.time()), 3600)
+            self.assertTrue(prev is None or d >= prev)
+            prev = d
+
+    def test_gpx_extreme_coords_still_valid_xml(self):
+        import xml.etree.ElementTree as ET
+        gpx = app.make_gpx(None, 1.4, pts=[(-90.0, -180.0), (90.0, 180.0), (0.0000001, -0.0000001)])
+        pts = [(float(e.get("lat")), float(e.get("lon"))) for e in ET.fromstring(gpx).iter() if e.tag.endswith("trkpt")]
+        self.assertEqual(pts[0], (-90.0, -180.0))
+        self.assertNotIn("e-", gpx)
+
+    def test_bookmark_names_with_xml_specials_roundtrip_and_serialize(self):
+        import json
+        import xml.etree.ElementTree as ET
+        names = ['<b>&"\'', "日本語・한국어・Ελληνικά 😀", "a\x00b\x1bc\nd\x7f\x85e", "​零寬"]
+        for n in names:
+            st, r = self.http("POST", "/api/bookmarks/add", {"name": n, "lat": 1, "lon": 2})
+            self.assertEqual((st, r["ok"]), (200, True), n)
+        st, r = self.http("GET", "/api/bookmarks")
+        got = [b["name"] for b in r["bookmarks"]]
+        self.assertEqual(got[:2], names[:2])
+        self.assertEqual(got[2], "a b c d  e")  # 控制字元換成空白
+        for g in got:
+            self.assertFalse(any(ord(c) < 32 or 127 <= ord(c) < 160 for c in g), repr(g))
+            el = ET.Element("name")
+            el.text = g
+            self.assertEqual(ET.fromstring(ET.tostring(el, encoding="unicode")).text, g)
+        json.loads(app.BOOKMARKS.read_text(encoding="utf-8"))
+
+    # ── 路徑遍歷／方法 ──
+    def test_path_traversal_variants_are_404(self):
+        for p in ("/../app.py", "/%2e%2e%2fapp.py", "/..%5capp.py", "/..\\app.py", "/static/../../app.py",
+                  "//etc/passwd", "/index.html/../app.py", "/%2e%2e/%2e%2e/windows/win.ini", "/api/../app.py"):
+            st, body = self.http("GET", p)
+            self.assertEqual(st, 404, p)
+            self.assertNotIn(b"import", body if isinstance(body, bytes) else b"", p)
+
+    def test_empty_and_query_only_paths(self):
+        st, _ = self.http("GET", "/?x=../../app.py")
+        self.assertEqual(st, 200)  # 首頁；查詢字串不影響讀哪個檔
+        st, _ = self.http("GET", "/index.html%00.py")
+        self.assertEqual(st, 404)
+
+    def test_huge_url_rejected(self):
+        st, _ = self.http("GET", "/api/status?" + "a" * 70000)
+        self.assertEqual(st, 414)
+
+    def test_illegal_methods_not_implemented(self):
+        for m in ("PUT", "DELETE", "PATCH", "TRACE", "OPTIONS", "FOO"):
+            st, _ = self.http(m, "/api/bookmarks", {"name": "x"})
+            self.assertEqual(st, 501, m)
+        self.assertEqual(app.jload(app.BOOKMARKS), [])
+
+    # ── 書籤持久化／錯誤碼 ──
+    def test_bookmark_duplicate_blank_long_and_bad_types(self):
+        ok = lambda b: self.http("POST", "/api/bookmarks/add", b)
+        self.assertTrue(ok({"name": "家", "lat": 1, "lon": 1})[1]["ok"])
+        self.assertTrue(ok({"name": " 家 ", "lat": 2, "lon": 2})[1]["ok"])  # 去空白後重名：覆蓋
+        bm = app.jload(app.BOOKMARKS)
+        self.assertEqual([(b["name"], b["lat"]) for b in bm], [("家", 2)])
+        for bad in ({"name": "", "lat": 1, "lon": 1}, {"name": "\n\t\x00", "lat": 1, "lon": 1},
+                    {"name": None, "lat": 1, "lon": 1}, {"name": 5, "lat": 1, "lon": 1},
+                    {"name": "x", "lat": "1", "lon": 1}, {"name": "x", "lat": 91, "lon": 1}):
+            st, r = ok(bad)
+            self.assertEqual((st, r["ok"]), (200, False), bad)
+            self.assertIsInstance(r["error"], str)
+        long = "長" * (app.NAME_MAX - 1) + " " + "尾" * 10
+        self.assertTrue(ok({"name": long, "lat": 1, "lon": 1})[1]["ok"])
+        names = [b["name"] for b in app.jload(app.BOOKMARKS)]
+        self.assertTrue(all(len(n) <= app.NAME_MAX and n == n.strip() for n in names), names)
+
+    def test_delete_missing_reports_zero_and_keeps_file(self):
+        self.http("POST", "/api/bookmarks/add", {"name": "留著", "lat": 1, "lon": 1})
+        before = app.BOOKMARKS.stat().st_mtime_ns
+        for name in ("沒有這個", None, 5, ["留著"]):
+            st, r = self.http("POST", "/api/bookmarks/del", {"name": name})
+            self.assertEqual((st, r), (200, {"ok": True, "removed": 0}), name)
+        self.assertEqual(app.BOOKMARKS.stat().st_mtime_ns, before)
+        st, r = self.http("POST", "/api/bookmarks/del", {"name": "留著"})
+        self.assertEqual(r, {"ok": True, "removed": 1})
+        self.assertEqual(app.jload(app.BOOKMARKS), [])
+
+    def test_concurrent_add_and_delete_keep_file_valid(self):
+        import json
+        import threading
+        errs = []
+
+        def work(i):
+            try:
+                self.http("POST", "/api/bookmarks/add", {"name": f"n{i}", "lat": 1, "lon": 1})
+                if i % 2:
+                    self.http("POST", "/api/bookmarks/del", {"name": f"n{i}"})
+                self.http("GET", "/api/bookmarks")
+            except Exception as e:  # noqa: BLE001
+                errs.append(e)
+        ts = [threading.Thread(target=work, args=(i,)) for i in range(20)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        self.assertEqual(errs, [])
+        names = sorted(b["name"] for b in json.loads(app.BOOKMARKS.read_text(encoding="utf-8")))
+        self.assertEqual(names, sorted(f"n{i}" for i in range(0, 20, 2)))
+        self.assertEqual(list(self.tmp.glob("*.tmp")), [])
+
+    def test_corrupt_file_recovers_on_next_add(self):
+        app.BOOKMARKS.write_text('[{"name": "好", "lat": 1, "lon": 1}, 7, {"name": 1}', encoding="utf-8")
+        st, r = self.http("GET", "/api/bookmarks")
+        self.assertEqual(r["bookmarks"], [])
+        self.assertTrue(self.http("POST", "/api/bookmarks/add", {"name": "新", "lat": 1, "lon": 1})[1]["ok"])
+        self.assertEqual([b["name"] for b in app.jload(app.BOOKMARKS)], ["新"])

@@ -660,11 +660,13 @@ def save_settings(b):
 
 def label(v, required=False):
     """書籤名稱／最近使用標籤：只收字串、去頭尾空白、最多 NAME_MAX 字（原本什麼型別都存進檔案）"""
+    if isinstance(v, str):  # 控制字元（換行、NUL、ESC…）換成空白：清單顯示錯亂、匯出時也不是合法 XML 字元
+        v = "".join(" " if ord(c) < 32 or 127 <= ord(c) < 160 else c for c in v)
     if not isinstance(v, str) or (required and not v.strip()):
         if required:
             raise ValueError("名稱不能是空的")
         return ""
-    return v.strip()[:NAME_MAX]
+    return v.strip()[:NAME_MAX].strip()
 
 
 def coord(b, klat, klon):
@@ -794,8 +796,11 @@ class H(BaseHTTPRequestHandler):
             if u.path == "/api/bookmarks/del":
                 name = b.get("name")  # 刪除照原樣比對：舊檔裡可能有沒去空白的名稱
                 with _store_lock:
-                    jsave(BOOKMARKS, [x for x in jload(BOOKMARKS) if x["name"] != name])
-                return self._send(200, {"ok": True})
+                    bm = jload(BOOKMARKS)
+                    keep = [x for x in bm if x["name"] != name]
+                    if len(keep) != len(bm):  # 刪不存在的名稱：不重寫檔案，回 removed=0 讓前端分得出來
+                        jsave(BOOKMARKS, keep)
+                return self._send(200, {"ok": True, "removed": len(bm) - len(keep)})
         except Exception as e:  # noqa: BLE001
             return self._send(200, {"ok": False, "error": str(e)})
         return self._send(404, {"error": "not found"})
