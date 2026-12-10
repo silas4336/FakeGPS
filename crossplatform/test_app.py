@@ -1291,6 +1291,32 @@ class RouteMathBoundaryTest(unittest.TestCase):
         self.assertTrue(truncated)
         self.assertEqual(len(pts), app.MAX_GPX_POINTS + 1)
 
+    def test_antipodal_route_no_math_domain_error(self):
+        # 12/10 r3：對蹠點附近 haversine 的 h 會算成 1.0000000000000002；目前 sqrt 剛好捨回 1，再大一點 asin 就 domain error，所以夾住
+        a, b = (79.0468493001319, -42.76647443224351), (-79.0468493001319, 137.2335255677565)
+        pts, total, truncated = app.gpx_points([a, b], 13.9)
+        self.assertAlmostEqual(total, 3.141592653589793 * 6371000, delta=1)  # 半圈地球
+        self.assertTrue(truncated and all(-90 <= p[0] <= 90 and -180 <= p[1] <= 180 for p in pts))
+
+    def test_bisect_interp_matches_linear_scan(self):
+        # 12/10 r3：插值改用二分搜尋，結果要跟原本逐段找完全一樣（含相鄰同點、跨換日線）
+        route = [(0.0, 179.9995), (0.0, 179.9995), (0.0, -179.9995), (0.0001, -179.999), (0.0001, -179.999), (0.0002, -179.998)]
+        pts, total, _ = app.gpx_points(route, 1.4)
+        self.assertEqual(pts[0], route[0])
+        self.assertEqual(pts[-1], route[-1])
+        self.assertTrue(all(abs(p[1]) >= 179.99 for p in pts))  # 走短邊，不繞地球
+        for (la1, lo1), (la2, lo2) in zip(pts, pts[1:]):
+            dlon = abs(lo2 - lo1)
+            self.assertLess(min(dlon, 360 - dlon), 0.0001)  # 每秒一步，不會跳點
+
+    def test_long_route_interp_is_fast(self):
+        route = [(LAT0 + k * 1e-6, LON0) for k in range(60000)]  # 約 6.7 km、六萬個點（每 0.1 m 一點）：舊的逐段找要好幾秒
+        t0 = time.time()
+        pts, _, truncated = app.gpx_points(route, 1.4)
+        self.assertFalse(truncated)
+        self.assertEqual(pts[-1], route[-1])
+        self.assertLess(time.time() - t0, 2.0)
+
     def test_duplicate_points_no_zero_division(self):
         pts, total, _ = app.gpx_points([(LAT0, LON0), (LAT0, LON0), (LAT1, LON0)], 1.4)
         self.assertGreater(total, 100)
@@ -1404,3 +1430,13 @@ class ApiParamBoundaryHttpTest(MovementWithFakeTest):
         self.assertEqual(st, 400)
         st, r = self.raw("/api/nope", b"{}")
         self.assertEqual(st, 404)
+
+    def test_content_length_only_ascii_digits(self):
+        # 12/10 r3：int() 會吃 "+2"、"1_0"，跟瀏覽器／代理的解讀不同；一律當成不合法的 body
+        for cl, body in (("+2", b"{}"), ("1_0", b"{}        "), ("2 2", b"{}")):
+            st, r = self.raw("/api/nope", body, {"Content-Length": cl})
+            self.assertEqual(st, 400, cl)
+        st, r = self.raw("/api/nope", b"{}", {"Content-Length": "2"})
+        self.assertEqual(st, 404)
+        st, r = self.raw("/api/nope", b"x" * 10, {"Content-Length": str(app.MAX_BODY + 1)})
+        self.assertEqual(st, 400)

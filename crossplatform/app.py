@@ -196,11 +196,13 @@ def gpx_points(route, mps, interval=1.0):
     """沿路線每 interval 秒取一點。回傳 (點列, 路線總長 m, 是否因點數上限被截斷)。"""
     if not route:
         raise ValueError("路線沒有任何點")
+    from bisect import bisect_left
     from math import radians, sin, cos, asin, sqrt
     def dist(a, b):
         la1, lo1, la2, lo2 = map(radians, [a[0], a[1], b[0], b[1]])
         h = sin((la2-la1)/2)**2 + cos(la1)*cos(la2)*sin((lo2-lo1)/2)**2
-        return 2 * 6371000 * asin(sqrt(h))
+        # 接近對蹠點時浮點誤差會讓 h 略大於 1（實測 1.0000000000000002）；再大一點 asin 就 math domain error，夾在 [0, 1]（12/10 r3）
+        return 2 * 6371000 * asin(min(1.0, sqrt(max(0.0, h))))
     cum = [0.0]
     for i in range(1, len(route)):
         cum.append(cum[-1] + dist(route[i-1], route[i]))
@@ -212,9 +214,8 @@ def gpx_points(route, mps, interval=1.0):
             return tuple(route[0])
         if t >= total:
             return tuple(route[-1])
-        i = 1
-        while i < len(cum) and cum[i] < t:
-            i += 1
+        # 第一個 cum[i] >= t 的 i（i >= 1）；原本逐段線性找，長路線（上萬點 × 5000 步）要跑好幾秒
+        i = min(bisect_left(cum, t, 1), len(cum) - 1)
         seg = cum[i] - cum[i-1]
         f = (t - cum[i-1]) / seg if seg > 0 else 0
         a, b = route[i-1], route[i]
@@ -712,11 +713,12 @@ class H(BaseHTTPRequestHandler):
 
     def _body_size(self):
         """Content-Length 不合法（非數字、負數、超過上限）回 None"""
-        try:
-            n = int(self.headers.get("Content-Length", 0))
-        except ValueError:
+        raw = (self.headers.get("Content-Length") or "0").strip()
+        # 只收 ASCII 數字：int() 會吃 "+2"、"1_0"、全形數字，跟瀏覽器／代理的解讀不同（12/10 r3）
+        if not (raw.isascii() and raw.isdigit()):
             return None
-        return n if 0 <= n <= MAX_BODY else None
+        n = int(raw)
+        return n if n <= MAX_BODY else None
 
     def _body(self, n):
         b = json.loads(self.rfile.read(n).decode()) if n else {}
