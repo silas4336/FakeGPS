@@ -115,12 +115,16 @@
 const $=s=>document.querySelector(s); let simOn=false,nudgeBusy=false,nudgeNext=null,routeLine=null,mover=null,map,marker,startMarker,picked=null,pickedLabel="",routeStart=null,lastPos=null,run=null,speed="walk",tmr=null,lastReq=0,routeReq=0;
 function toast(m,ok=true){const t=$('#toast');t.textContent=m;t.style.borderColor=ok?'var(--green)':'var(--red)';t.classList.add('show');setTimeout(()=>t.classList.remove('show'),2600);}
 const api=(p,o)=>fetch(p,o).then(r=>r.json());
+const DOWN='連不到 FakeGPS 程式';  // 程式關掉時 fetch 會丟例外：按鈕類請求一律改回 {ok:false} 讓畫面提示，不留未接住的例外
+const apiOk=(p,o)=>api(p,o).catch(()=>({ok:false,error:DOWN}));
+let wasDown=false;
 function pick(lat,lon,label){picked=[lat,lon];pickedLabel=label||"";$('#lat').value=(+lat).toFixed(6);$('#lon').value=(+lon).toFixed(6);
   if(!marker){marker=L.marker([lat,lon],{draggable:true}).addTo(map);marker.on('dragend',e=>{const p=e.target.getLatLng();pick(p.lat,p.lng,'拖曳');});}
   else marker.setLatLng([lat,lon]); $('#s-end').textContent=label||'選取點'; map.panTo([lat,lon]);}
 
 async function refresh(){let s;try{s=await api('/api/status');}catch(e){  // FakeGPS 程式關掉或重啟中：原本每 4 秒丟一次未接住的例外，畫面停在舊狀態
-    $('#d-tun').className='dot off';$('#t-tun').textContent='連不到 FakeGPS 程式';$('#hint').textContent='⚠️ 連不到 FakeGPS 程式：請確認視窗還開著，重開後這頁會自動恢復';$('#b-conn').disabled=true;return;}
+    $('#d-tun').className='dot off';$('#t-tun').textContent='連不到 FakeGPS 程式';$('#hint').textContent='⚠️ 連不到 FakeGPS 程式：請確認視窗還開著，重開後這頁會自動恢復';$('#b-conn').disabled=true;wasDown=true;return;}
+  if(wasDown){wasDown=false;loadSettings();loadBM();}  // 斷線期間畫面可能跟伺服器不一致：恢復後以伺服器為準
   $('#os').textContent=s.os;
   $('#d-dev').className='dot '+(s.device_connected?'on':'off');$('#t-dev').textContent=s.device_connected?('手機：'+s.device_name):'未偵測到手機';
   const sel=$('#dev-sel'),devs=s.devices||[];sel.hidden=devs.length<2;sel.disabled=s.tunnel_up;
@@ -135,12 +139,12 @@ async function refresh(){let s;try{s=await api('/api/status');}catch(e){  // Fak
   $('#hint').textContent=lost?`⚠️ 連線中斷了（結束碼 ${lost.code}）：${lost.hint}`:!s.device_connected?'⚠️ 插上 iPhone、解鎖、信任（Windows 需 Apple 裝置 app）':(s.tunnel_up?'✓ 可以設定位置了':'按上方連線（需系統管理員）');
   $('#hint').title=lost?(lost.detail||'（無輸出）'):'';
 }
-async function loadBM(){const {bookmarks,recents}=await api('/api/bookmarks');
+async function loadBM(){let d;try{d=await api('/api/bookmarks');}catch(e){wasDown=true;return;}const {bookmarks,recents}=d;  // 斷線：保留畫面上的舊書籤，恢復後 refresh 會重讀
   const mk=(arr,box,sec,del)=>{const b=$(box);if(!arr.length){$(sec).style.display='none';return;}$(sec).style.display='';b.innerHTML='';
     arr.forEach(it=>{const e=document.createElement('span');e.className='chip';const t=document.createElement('span');t.textContent='📍 '+(it.name||(it.lat.toFixed(3)+','+it.lon.toFixed(3)));e.append(t);
       if(del){const x=document.createElement('span');x.className='x';x.textContent='✕';e.append(x);}
-      e.querySelector('span').onclick=async()=>{pick(it.lat,it.lon,it.name);const r=await api('/api/set',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({lat:it.lat,lon:it.lon,label:it.name})});toast(r.ok?('已送出：'+it.name):('失敗：'+(r.error||'')),r.ok);refresh();};
-      if(del)e.querySelector('.x').onclick=async(ev)=>{ev.stopPropagation();const r=await api('/api/bookmarks/del',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:it.name})});if(!r.ok)toast('書籤沒刪掉：'+(r.error||''),false);loadBM();};
+      e.querySelector('span').onclick=async()=>{pick(it.lat,it.lon,it.name);const r=await apiOk('/api/set',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({lat:it.lat,lon:it.lon,label:it.name})});toast(r.ok?('已送出：'+it.name):('失敗：'+(r.error||'')),r.ok);refresh();};
+      if(del)e.querySelector('.x').onclick=async(ev)=>{ev.stopPropagation();const r=await apiOk('/api/bookmarks/del',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:it.name})});if(!r.ok)toast('書籤沒刪掉：'+(r.error||''),false);loadBM();};
       b.appendChild(e);});};
   mk(bookmarks,'#bm','#bm-sec',true); mk(recents,'#rc','#rc-sec',false);}
 
@@ -154,18 +158,19 @@ $('#b-conn').onclick=async()=>{$('#b-conn').disabled=true;$('#b-conn').textConte
   if(r.ok){showStep(null);toast('tunnel 已建立');}
   else{showStep(r.step,true);$('#err-msg').textContent=r.error||'失敗';$('#err-detail').textContent=r.detail||'（無輸出）';$('#err').hidden=false;toast('連線失敗',false);}
   refresh();};
-async function doSearch(){const q=$('#q').value.trim();if(q.length<2){$('#results').innerHTML='';return;}const my=++lastReq;const r=await api('/api/search?q='+encodeURIComponent(q));if(my!==lastReq)return;
+async function doSearch(){const q=$('#q').value.trim();if(q.length<2){$('#results').innerHTML='';return;}const my=++lastReq;const r=await apiOk('/api/search?q='+encodeURIComponent(q));if(my!==lastReq)return;if(r.ok===false){toast('搜尋失敗：'+r.error,false);return;}
   $('#results').innerHTML='';(r.results||[]).forEach(it=>{const e=document.createElement('div');e.className='res';const n=document.createElement('div');n.textContent=it.name;e.append(n);
     if(it.label&&it.label!==it.name){const sm=document.createElement('small');sm.textContent=it.label;e.append(sm);}e.onclick=()=>pick(it.lat,it.lon,it.name);$('#results').appendChild(e);});}
 $('#q').addEventListener('input',()=>{clearTimeout(tmr);tmr=setTimeout(doSearch,350);});
 function cur(){const a=parseFloat($('#lat').value),b=parseFloat($('#lon').value);if(isNaN(a)||isNaN(b))return null;if(a<-90||a>90||b<-180||b>180)return 'range';return[a,b];}
 $('#b-set').onclick=async()=>{const p=cur();if(!p){toast('請先選地點或輸入座標',false);return;}if(p==='range'){toast('座標超出範圍',false);return;}routeReq++;
-  const r=await api('/api/set',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({lat:p[0],lon:p[1],label:pickedLabel||(p[0]+','+p[1])})});toast(r.ok?'已送出位置（請在手機地圖確認）':('失敗：'+(r.error||'')),r.ok);refresh();loadBM();};
-api('/api/settings').then(s=>{$('#restore-exit').checked=s.restore_on_exit;});
-$('#restore-exit').onchange=async e=>{const v=e.target.checked,r=await api('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({restore_on_exit:v})});if(!r.ok){e.target.checked=!v;}toast(r.ok?(v?'關閉程式時會恢復真實位置':'關閉程式後保留模擬位置'):(r.error||'設定失敗'),r.ok);};
+  const r=await apiOk('/api/set',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({lat:p[0],lon:p[1],label:pickedLabel||(p[0]+','+p[1])})});toast(r.ok?'已送出位置（請在手機地圖確認）':('失敗：'+(r.error||'')),r.ok);refresh();loadBM();};
+function loadSettings(){api('/api/settings').then(s=>{$('#restore-exit').checked=s.restore_on_exit;}).catch(()=>{wasDown=true;});}  // 讀不到：等 refresh 偵測恢復後重讀
+loadSettings();
+$('#restore-exit').onchange=async e=>{const v=e.target.checked,r=await apiOk('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({restore_on_exit:v})});if(!r.ok){e.target.checked=!v;}toast(r.ok?(v?'關閉程式時會恢復真實位置':'關閉程式後保留模擬位置'):(r.error||'設定失敗'),r.ok);};
 $('#b-clear').onclick=async()=>{routeReq++;const r=await api('/api/clear',{method:'POST'}).catch(()=>({ok:false,error:'連不到 FakeGPS 程式'}));toast(r.ok?'已清除，恢復真實 GPS':(r.error||'清除失敗'),r.ok);refresh();};
 $('#b-star').onclick=async()=>{const p=cur();if(!p||p==='range'){toast('請先選一個地點',false);return;}const name=prompt('書籤名稱：',pickedLabel||'');if(!name)return;
-  const r=await api('/api/bookmarks/add',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,lat:p[0],lon:p[1]})});toast(r.ok?('已加書籤：'+name):('書籤沒存成：'+(r.error||'')),r.ok);loadBM();};
+  const r=await apiOk('/api/bookmarks/add',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,lat:p[0],lon:p[1]})});toast(r.ok?('已加書籤：'+name):('書籤沒存成：'+(r.error||'')),r.ok);loadBM();};
 document.querySelectorAll('#speed button').forEach(b=>b.onclick=()=>{speed=b.dataset.m;document.querySelectorAll('#speed button').forEach(x=>x.classList.toggle('sel',x===b));});
 $('#b-start').onclick=()=>{if(!picked){toast('先在地圖選一個點',false);return;}routeStart=picked.slice();if(startMarker)startMarker.setLatLng(routeStart);else startMarker=L.marker(routeStart,{opacity:.7}).addTo(map);$('#s-start').textContent=pickedLabel||'選取點';toast('起點已設');};
 const fmtDur=t=>t<60?t+' 秒':t<3600?Math.round(t/60)+' 分':(t/3600).toFixed(1)+' 小時';
@@ -190,7 +195,7 @@ const osm=L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZ
 const sat=L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',{maxZoom:19,attribution:'© Esri'});
 L.control.layers({"地圖":osm,"衛星":sat}).addTo(map);
 map.on('click',e=>pick(e.latlng.lat,e.latlng.lng,'地圖選點'));
-$('#dev-sel').onchange=async e=>{const r=await api('/api/select',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({udid:e.target.value})});if(!r.ok)toast(r.error,false);refresh();};
+$('#dev-sel').onchange=async e=>{const r=await apiOk('/api/select',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({udid:e.target.value})});if(!r.ok)toast(r.error,false);refresh();};
 // 搖桿：同一時間最多一個 /api/set 在途，期間的點只保留最新一個 → 每秒最多一個子程序
 async function sendNudge(p){if(nudgeBusy){nudgeNext=p;return;}nudgeBusy=true;
   // 連不到伺服器時 fetch 會丟例外：不接住的話 nudgeBusy 永遠是 true，搖桿到重新整理前都送不出去

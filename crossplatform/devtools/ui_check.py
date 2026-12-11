@@ -199,12 +199,26 @@ def main():
             page.evaluate(f"pick({FAST[0]},{FAST[1]},'快')")
             page.click("#b-go")
             page.wait_for_function("document.querySelector('#toast').textContent==='失敗：連不到 FakeGPS 程式'", timeout=5000)
+            # 送出位置：要提示失敗（原本 toast 空白、丟頁面例外）
+            page.evaluate("document.querySelector('#toast').textContent=''")
+            page.click("#b-set")
+            page.wait_for_function("document.querySelector('#toast').textContent==='失敗：連不到 FakeGPS 程式'", timeout=5000)
+            # 切「關閉程式時恢復真實位置」：沒存成就要還原勾選並提示（原本畫面改了、設定沒存）
+            before = page.is_checked("#restore-exit")
+            page.evaluate("document.querySelector('#toast').textContent=''")
+            page.click("#restore-exit")
+            page.wait_for_function("document.querySelector('#toast').textContent==='連不到 FakeGPS 程式'", timeout=5000)
+            check(page.is_checked("#restore-exit") == before, "斷線時切設定，勾選沒有還原")
+            # 斷線期間畫面跟伺服器不一致（例如別的分頁改過）：恢復後要以伺服器為準
+            page.evaluate("document.querySelector('#restore-exit').checked=!document.querySelector('#restore-exit').checked")
 
             # 5. 重開程式：頁面不用重新整理就恢復，能再連線
             srv = Server(port, state)
             page.wait_for_timeout(300)  # 重開前失敗的請求，console 事件可能晚一點才送到：先收完再切回「不准有 error」
             down["on"] = False
             page.wait_for_function("!document.querySelector('#hint').textContent.includes('連不到')", timeout=10000)
+            srv_restore = page.evaluate("fetch('/api/settings').then(r=>r.json())")["restore_on_exit"]
+            page.wait_for_function(f"document.querySelector('#restore-exit').checked==={'true' if srv_restore else 'false'}", timeout=5000)
             page.wait_for_function("!document.querySelector('#b-conn').disabled", timeout=20000)
             page.click("#b-conn")
             page.wait_for_function("document.querySelector('#hint').textContent.includes('可以設定位置')", timeout=20000)
