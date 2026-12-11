@@ -170,6 +170,8 @@ class StateTest(unittest.TestCase):
         self.tmp = Path(tmp.name)
         for p in (mock.patch.object(app, "SETTINGS", self.tmp / "settings.json"),
                   mock.patch.object(app, "ROUTE_GPX", self.tmp / "route.gpx"),
+                  mock.patch.object(app, "BOOKMARKS", self.tmp / "bookmarks.json"),
+                  mock.patch.object(app, "RECENTS", self.tmp / "recents.json"),
                   mock.patch.dict(os.environ, {"PYTHONPATH": FAKE, "FAKE_LOG": str(self.tmp / "log")}),
                   mock.patch.dict(app._tunnel), mock.patch.dict(app._sim), mock.patch.dict(app._last),
                   mock.patch.dict(app._dev, {"list": [], "at": None, "udid": None}), mock.patch.dict(app._route)):
@@ -189,6 +191,27 @@ class StateTest(unittest.TestCase):
         h._send = lambda code, b, ctype=None: out.append(b)
         h.do_POST()
         return out[0]
+
+
+class StateIsolationTest(StateTest):
+    """StateTest 的子類別（含 test_r7_race）會送 /api/set、改書籤：所有狀態檔都要指到暫存資料夾，
+    不能寫進使用者真的 ~/.fakegps（12/11 曾把假的「家 (1.5,2.5)」寫進 recents.json）"""
+
+    def test_every_state_file_points_into_tmp(self):
+        # 已知的四個，加上日後在 STATE_DIR 新增、卻沒在 StateTest patch 到的
+        names = {"BOOKMARKS", "RECENTS", "SETTINGS", "ROUTE_GPX"} | {
+            n for n, v in vars(app).items() if isinstance(v, Path) and v.parent == app.STATE_DIR}
+        for n in sorted(names):
+            with self.subTest(n):
+                self.assertEqual(getattr(app, n).parent, self.tmp)
+
+    def test_set_location_writes_recents_only_into_tmp(self):
+        real = app.STATE_DIR / "recents.json"
+        before = real.read_bytes() if real.exists() else None
+        with mock.patch.object(app, "set_location", return_value={"ok": True}):
+            self.assertTrue(self.post("/api/set", {"lat": 1.5, "lon": 2.5, "label": "隔離測試"})["ok"])
+        self.assertEqual(real.read_bytes() if real.exists() else None, before)
+        self.assertEqual([x["name"] for x in app.jload(app.RECENTS)], ["隔離測試"])
 
 
 class RouteControlTest(StateTest):
