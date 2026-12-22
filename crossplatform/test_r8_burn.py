@@ -350,5 +350,119 @@ class ShutdownRaceTest(StateTest):
         po.assert_not_called()
 
 
+class DetectErrorTest(StateTest):
+    def test_detect_devices_missing_pmd3_surfaces_hint_and_detail(self):
+        with mock.patch.object(app, "run", return_value=(1, "", "ModuleNotFoundError: No module named 'pymobiledevice3'")):
+            r = app.start_tunnel()
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["step"], "detect")
+        self.assertIn("找不到 pymobiledevice3", r["error"])
+        self.assertIn("No module named 'pymobiledevice3'", r["detail"])
+
+    def test_detect_devices_invalid_json_records_detail(self):
+        with mock.patch.object(app, "run", return_value=(0, "not-json", "")):
+            r = app.start_tunnel()
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["step"], "detect")
+        self.assertIn("解析失敗", r["detail"])
+
+
+class ErrorVisibilityTest(HttpTest):
+    def test_geocode_all_fail_returns_error_on_api_search(self):
+        import json
+        with mock.patch.object(app, "_curl_json", side_effect=RuntimeError("429 Too Many Requests")):
+            st, _, body = self.get("/api/search?q=taipei")
+        self.assertEqual(st, 200)
+        d = json.loads(body)
+        self.assertFalse(d["ok"])
+        self.assertEqual(d["results"], [])
+        self.assertIn("429 Too Many Requests", d["error"])
+
+    def test_geocode_partial_success_empty_is_not_error(self):
+        import json
+        # Photon 失敗、Nominatim 成功但無結果 → 正常空陣列，不報錯
+        with mock.patch.object(app, "_curl_json", side_effect=[RuntimeError("down"), []]):
+            st, _, body = self.get("/api/search?q=nowhere12345")
+        self.assertEqual(st, 200)
+        d = json.loads(body)
+        self.assertTrue(d["ok"])
+        self.assertEqual(d["results"], [])
+
+    def test_route_straight_fallback_flag_and_frontend_hint(self):
+        import json
+        import shutil
+        app._tunnel.update(proc=FakeProc(), host="fd00::1", port="51234", mounted=True)
+        with mock.patch.object(app, "_curl_json", side_effect=RuntimeError("offline")), \
+                mock.patch.object(app, "_spawn_sim", side_effect=lambda cmd: app._sim.update(proc=FakeProc())):
+            st, _, body = self.get(
+                "/api/route",
+                headers={"Origin": f"http://127.0.0.1:{self.srv.server_port}", "Content-Type": "application/json"},
+                method="POST",
+                body=json.dumps({"slat": 25.0, "slon": 121.5, "elat": 25.001, "elon": 121.5}).encode(),
+            )
+        self.assertEqual(st, 200)
+        d = json.loads(body)
+        self.assertTrue(d["ok"])
+        self.assertEqual(d.get("fallback"), "straight")
+
+        # 同步驗證前端 index.html 在收到 fallback:'straight' 時會在 route-meta 與 toast 顯示直線提示
+        if shutil.which("node"):
+            js = r"""
+const fs=require('fs'),html=fs.readFileSync(process.argv[1],'utf8');
+const src=html.slice(html.lastIndexOf('<script>')+8,html.lastIndexOf('</script>'));
+const any=()=>new Proxy(function(){},{get:(t,k)=>k===Symbol.toPrimitive?()=>'1':k===Symbol.iterator?undefined:k in t?t[k]:(t[k]=any()),apply:()=>any(),set:(t,k,v)=>{t[k]=v;return true;}});
+const els={},document={querySelector:s=>els[s]??=any(),querySelectorAll:()=>[],createElement:any,addEventListener(){},activeElement:any()};
+const fetch=async(p)=>({json:async()=>p==='/api/route'?{ok:true,path:[[25,121.5],[25.001,121.5]],distance_m:111,duration_s:80,truncated:false,fallback:'straight'}:{bookmarks:[],recents:[]}});
+const run=new Function('document','L','fetch','setInterval','setTimeout','clearTimeout','prompt','Option',src+';return {pick};');
+(async()=>{
+  const pg=run(document,any(),fetch,()=>0,()=>0,()=>0,()=>'',any());
+  pg.pick(25.001,121.5,'終點');
+  await els['#b-go'].onclick();
+  console.log(JSON.stringify({meta:els['#route-meta'].textContent,toast:els['#toast'].textContent}));
+  process.exit(0);
+})().catch(e=>{console.error(e);process.exit(1);});
+"""
+            p = subprocess.run(["node", "-e", js, str(Path(app.__file__).resolve().parent / "index.html")],
+                               capture_output=True, encoding="utf-8", timeout=20)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            out = json.loads(p.stdout)
+            self.assertIn("改走直線", out["meta"])
+            self.assertIn("改走直線", out["toast"])
+
+    def test_do_post_distinguishes_value_error_400_and_internal_error_500(self):
+        import contextlib
+        import io
+        import json
+        origin = {"Origin": f"http://127.0.0.1:{self.srv.server_port}", "Content-Type": "application/json"}
+        st, _, body = self.get("/api/set", origin, method="POST", body=b'{"lat":"bad","lon":0}')
+        self.assertEqual(st, 400)
+        self.assertFalse(json.loads(body)["ok"])
+
+        buf = io.StringIO()
+        with mock.patch.object(app, "start_tunnel", side_effect=KeyError("broken_key")), \
+                contextlib.redirect_stderr(buf):
+            st, _, body = self.get("/api/start", origin, method="POST", body=b"{}")
+        self.assertEqual(st, 500)
+        self.assertFalse(json.loads(body)["ok"])
+        self.assertIn("KeyError", buf.getvalue())
+
+    def test_wait_for_rsd_pump_exception_does_not_wait_full_timeout(self):
+        class BrokenStdout:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def __iter__(self):
+                raise OSError("pipe broken")
+
+        fake = mock.Mock(stdout=BrokenStdout())
+        t0 = time.monotonic()
+        rsd, lines, why = app.wait_for_rsd(fake, timeout=10)
+        self.assertLess(time.monotonic() - t0, 2.0)
+        self.assertEqual((rsd, lines, why), (None, [], "exited"))
+
+
 if __name__ == "__main__":
     unittest.main()

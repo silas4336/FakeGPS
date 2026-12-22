@@ -263,21 +263,28 @@ def run(args, timeout=90):
 
 
 def detect_devices():
-    """用 usbmux list（跨平台，免 libimobiledevice）列出裝置；有 USB 的只列 USB。"""
-    rc, out, _ = run(["usbmux", "list"])
+    """用 usbmux list（跨平台，免 libimobiledevice）列出裝置；有 USB 的只列 USB。
+    失敗時將錯誤原因記到 _dev["err"]，避免 _start_tunnel 把缺套件／錯誤一律包成「未偵測到 iPhone」（F6）。"""
+    rc, out, err = run(["usbmux", "list"])
     if rc != 0:
+        _dev["err"] = (err or out).strip() or f"usbmux list 失敗（exit {rc}）"
         return []
     try:
         devs = json.loads(out)
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
+        _dev["err"] = f"usbmux list 輸出解析失敗：{e}"
         return []
-    usb = [d for d in devs if d.get("ConnectionType") == "USB"] or devs
+    if not isinstance(devs, list):
+        _dev["err"] = "usbmux list 回傳非清單資料"
+        return []
+    _dev["err"] = None
+    usb = [d for d in devs if isinstance(d, dict) and d.get("ConnectionType") == "USB"] or [d for d in devs if isinstance(d, dict)]
     return [{"udid": d.get("Identifier"), "name": d.get("DeviceName") or d.get("Identifier"),
              "version": d.get("ProductVersion")} for d in usb]
 
 
 DEVICE_TTL = 15  # 秒；status 輪詢最多這麼久才重跑一次 usbmux list
-_dev = {"list": [], "at": None, "udid": None}  # udid：使用者選的裝置，None＝第一台
+_dev = {"list": [], "at": None, "udid": None, "err": None}  # udid：使用者選的裝置，None＝第一台
 _dev_lock = threading.Lock()
 
 
@@ -288,6 +295,7 @@ def device(fresh=False):
     if fresh or ((_dev["at"] is None or time.monotonic() - _dev["at"] > DEVICE_TTL) and not _dev_lock.locked()):
         with _dev_lock:
             if fresh or _dev["at"] is None or time.monotonic() - _dev["at"] > DEVICE_TTL:
+                _dev["err"] = None
                 _dev.update(list=detect_devices(), at=time.monotonic())
     devs = _dev["list"]
     return next((d for d in devs if d["udid"] == _dev["udid"]), devs[0] if devs else None)
@@ -331,7 +339,7 @@ def _curl_json(url, timeout=15):
 
 def geocode(q, limit=8):
     enc = urllib.parse.quote(q)
-    results, seen = [], set()
+    results, seen, errs = [], set(), []
     try:
         d = _curl_json(f"https://photon.komoot.io/api/?q={enc}&limit={limit}&lang=default")
         for f in d.get("features", []):
@@ -345,16 +353,18 @@ def geocode(q, limit=8):
                 continue
             seen.add(key)
             results.append({"name": name or label, "label": label, "lat": c[1], "lon": c[0]})
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as e:  # noqa: BLE001
+        errs.append(f"Photon: {e}")
     if not results:
         try:
             d = _curl_json(f"https://nominatim.openstreetmap.org/search?q={enc}&format=json&limit={limit}")
             for r in d:
                 results.append({"name": r["display_name"].split(",")[0], "label": r["display_name"],
                                 "lat": float(r["lat"]), "lon": float(r["lon"])})
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as e:  # noqa: BLE001
+            errs.append(f"Nominatim: {e}")
+    if not results and len(errs) == 2:
+        raise RuntimeError("; ".join(errs))
     return results[:limit]
 
 
@@ -362,6 +372,13 @@ def geocode(q, limit=8):
 # 公開的 router.project-osrm.org 只有開車：網址寫 foot 也照樣回開車路線（2026-11-21 實測，距離、時間跟 driving 一模一樣）。
 # 步行／騎車改走 FOSSGIS 的 routing.openstreetmap.de（各自有 foot／bike／car），失敗再退回 OSRM，最後才走直線
 ROUTERS = {"walk": "routed-foot", "bike": "routed-bike", "drive": "routed-car"}
+
+
+class _RouteList(list):
+    """保持與 list 完全相容，同時附帶 fallback 標記（例如退回直線時為 'straight'）。"""
+    def __init__(self, items, fallback=None):
+        super().__init__(items)
+        self.fallback = fallback
 
 
 def route_coords(start, end, mode):
@@ -375,8 +392,8 @@ def route_coords(start, end, mode):
             continue
         # 空路線送進 gpx_points 會 IndexError；不是清單（null）或有壞點（字串、null、NaN、超出範圍）整條不用，換下一個
         if isinstance(coords, list) and len(coords) >= 2 and all(_valid_lonlat(c) for c in coords):
-            return [(float(c[1]), float(c[0])) for c in coords]
-    return [tuple(start), tuple(end)]
+            return _RouteList([(float(c[1]), float(c[0])) for c in coords], fallback=None)
+    return _RouteList([tuple(start), tuple(end)], fallback="straight")
 
 
 def _valid_lonlat(c):
@@ -516,13 +533,18 @@ def wait_for_rsd(proc, timeout, tail=None):
     waiting.set()
 
     def pump():
-        with proc.stdout:  # 讀到 EOF 就關掉 pipe，tunnel 子程序結束後不留未關閉的檔案
-            for line in proc.stdout:
-                if waiting.is_set():
-                    q.put(line)
-                elif tail is not None:
-                    tail.append(line.rstrip())
-        q.put(None)
+        try:
+            with proc.stdout:  # 讀到 EOF 就關掉 pipe，tunnel 子程序結束後不留未關閉的檔案
+                for line in proc.stdout:
+                    if waiting.is_set():
+                        q.put(line)
+                    elif tail is not None:
+                        tail.append(line.rstrip())
+        except Exception as e:  # noqa: BLE001
+            if tail is not None:
+                tail.append(f"讀取 tunnel 輸出失敗：{e}")
+        finally:
+            q.put(None)
 
     threading.Thread(target=pump, daemon=True).start()
     lines, deadline = [], time.monotonic() + timeout
@@ -583,7 +605,10 @@ def _start_tunnel():
     if _is_aborted(sgen):
         return _fail("detect", "程式正在關閉，已取消連線")
     if not dev:
-        return _fail("detect", "未偵測到 iPhone（請插上 USB、解鎖、信任；Windows 需安裝 Apple 裝置 app）")
+        det_err = _dev.get("err") or ""
+        fallback = "未偵測到 iPhone（請插上 USB、解鎖、信任；Windows 需安裝 Apple 裝置 app）"
+        msg = hint_for(det_err, fallback) if det_err else fallback
+        return _fail("detect", msg, det_err)
 
     if not (proc_alive(_tunnel["proc"]) and _tunnel["host"]):  # 偵測裝置期間才斷的也算：再收一次（沒在跑就什麼都不做）
         stop_sim()
@@ -1085,7 +1110,10 @@ class H(BaseHTTPRequestHandler):
         return n if n <= MAX_BODY else None
 
     def _body(self, n):
-        b = json.loads(self.rfile.read(n).decode("utf-8-sig")) if n else {}
+        try:
+            b = json.loads(self.rfile.read(n).decode("utf-8-sig")) if n else {}
+        except RecursionError as e:
+            raise ValueError("請求 JSON 巢狀過深") from e
         if not isinstance(b, dict):  # 例如 [] 或 "x"：原本到 b.get 才 AttributeError，訊息看不懂
             raise ValueError("請求內容要是 JSON 物件")
         return b
@@ -1109,7 +1137,12 @@ class H(BaseHTTPRequestHandler):
                 return self._send(200, data)
             if u.path == "/api/search":
                 q = urllib.parse.parse_qs(u.query).get("q", [""])[0]
-                return self._send(200, {"results": geocode(q) if q.strip() else []})
+                if not q.strip():
+                    return self._send(200, {"ok": True, "results": []})
+                try:
+                    return self._send(200, {"ok": True, "results": geocode(q)})
+                except Exception as e:  # noqa: BLE001
+                    return self._send(200, {"ok": False, "results": [], "error": f"搜尋服務失敗：{e}"})
             return self._send(404, {"error": "not found"})
         except Exception:  # noqa: BLE001
             traceback.print_exc()
@@ -1163,8 +1196,12 @@ class H(BaseHTTPRequestHandler):
                 if not isinstance(mode, str) or mode not in ROUTERS:  # [] / {} 原本在 dict.get 丟 unhashable TypeError
                     mode = "walk"
                 coords = route_coords(start, coord(b, "elat", "elon"), mode)
+                fallback = getattr(coords, "fallback", None)
                 mps = {"walk": 1.4, "bike": 5.5, "drive": 13.9}[mode]
-                return self._send(200, play_route(coords, mps, gen))
+                res = play_route(coords, mps, gen)
+                if res.get("ok") and fallback:
+                    res = {**res, "fallback": fallback}
+                return self._send(200, res)
             if u.path == "/api/bookmarks/add":
                 name, (lat, lon) = label(b.get("name"), required=True), coord(b, "lat", "lon")
                 with _store_lock:
@@ -1180,8 +1217,14 @@ class H(BaseHTTPRequestHandler):
                     if len(keep) != len(bm):  # 刪不存在的名稱：不重寫檔案，回 removed=0 讓前端分得出來
                         jsave(BOOKMARKS, keep)
                 return self._send(200, {"ok": True, "removed": len(bm) - len(keep)})
+        except ValueError as e:
+            return self._send(400, {"ok": False, "error": str(e)})
+        except TimeoutError as e:
+            self.close_connection = True  # body 沒讀完，不能沿用這條連線
+            return self._send(408, {"ok": False, "error": str(e)})
         except Exception as e:  # noqa: BLE001
-            return self._send(200, {"ok": False, "error": str(e)})
+            traceback.print_exc()
+            return self._send(500, {"ok": False, "error": str(e)})
         return self._send(404, {"error": "not found"})
 
 

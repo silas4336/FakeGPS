@@ -261,14 +261,24 @@ class MovementWithFakeTest(unittest.TestCase):
         app._tunnel.update(proc=None, host=None, port=None, step=None, mounted=False)
         app._last.update(lat=None, lon=None)
 
-    def post(self, path, body=None):
+    def post(self, path, body=None, expect=200):
         import json
+        import urllib.error
         import urllib.request
         req = urllib.request.Request(f"http://127.0.0.1:{self.srv.server_port}{path}",
                                      data=json.dumps(body or {}).encode(),
                                      headers={"Content-Type": "application/json",
                                               "Origin": f"http://127.0.0.1:{self.srv.server_port}"})
-        return json.load(urllib.request.urlopen(req))
+        try:
+            with urllib.request.urlopen(req) as resp:
+                self.assertEqual(resp.status, expect)
+                return json.load(resp)
+        except urllib.error.HTTPError as e:
+            try:
+                self.assertEqual(e.code, expect)
+                return json.load(e)
+            finally:
+                e.close()
 
     def test_nudge_set_skips_recents(self):
         import json
@@ -634,7 +644,7 @@ class LocalOnlyHttpTest(unittest.TestCase):
 
     def test_bad_coordinates_return_error_not_saved(self):
         st, r = self.req("POST", "/api/bookmarks/add", self.same_origin(), {"name": "壞", "lat": "abc", "lon": 1})
-        self.assertEqual(st, 200)
+        self.assertEqual(st, 400)
         self.assertFalse(r["ok"])
         self.assertNotIn("壞", [b["name"] for b in app.jload(app.BOOKMARKS)])
 
@@ -666,7 +676,7 @@ class LocalOnlyHttpTest(unittest.TestCase):
 
     def test_non_object_body_is_a_clear_error(self):
         st, r = self.req("POST", "/api/bookmarks/add", self.same_origin(), [1, 2, 3])
-        self.assertEqual(st, 200)
+        self.assertEqual(st, 400)
         self.assertFalse(r["ok"])
         self.assertIn("JSON 物件", r["error"])
 
@@ -1383,13 +1393,13 @@ class ApiParamBoundaryHttpTest(MovementWithFakeTest):
         before = app.RECENTS.read_text(encoding="utf-8") if app.RECENTS.exists() else None
         for body in ({"lat": "25", "lon": 121}, {"lat": 91, "lon": 0}, {"lat": 0}, {"lat": True, "lon": 1}):
             with self.subTest(body=body):
-                r = self.post("/api/set", body)
+                r = self.post("/api/set", body, expect=400)
                 self.assertFalse(r["ok"])
                 self.assertIn("座標", r["error"])
         # JSON 的 NaN／Infinity（json.loads 預設接受）也要擋
         for raw in (b'{"lat": NaN, "lon": 0}', b'{"lat": Infinity, "lon": 0}', b'{"lat": 0, "lon": -Infinity}'):
             st, r = self.raw("/api/set", raw)
-            self.assertEqual(st, 200)
+            self.assertEqual(st, 400)
             self.assertFalse(r["ok"], raw)
         self.assertIsNone(app._last["lat"])
         after = app.RECENTS.read_text(encoding="utf-8") if app.RECENTS.exists() else None
@@ -1408,12 +1418,12 @@ class ApiParamBoundaryHttpTest(MovementWithFakeTest):
 
     def test_route_partial_start_rejected(self):
         self.assertTrue(self.post("/api/start")["ok"])
-        r = self.post("/api/route", {"slat": LAT0, "elat": LAT1, "elon": LON0})
+        r = self.post("/api/route", {"slat": LAT0, "elat": LAT1, "elon": LON0}, expect=400)
         self.assertFalse(r["ok"])
         self.assertIn("座標", r["error"])
 
     def test_bookmark_add_boundaries(self):
-        r = self.post("/api/bookmarks/add", {"name": "   ", "lat": 1, "lon": 1})
+        r = self.post("/api/bookmarks/add", {"name": "   ", "lat": 1, "lon": 1}, expect=400)
         self.assertFalse(r["ok"])
         r = self.post("/api/bookmarks/add", {"name": "x" * 500, "lat": -90, "lon": 180})
         self.assertTrue(r["ok"])
@@ -1424,10 +1434,10 @@ class ApiParamBoundaryHttpTest(MovementWithFakeTest):
 
     def test_body_errors(self):
         st, r = self.raw("/api/set", b"[1, 2]")
-        self.assertEqual(st, 200)
+        self.assertEqual(st, 400)
         self.assertFalse(r["ok"])
         st, r = self.raw("/api/set", b"\xff\xfe")  # 不是 UTF-8
-        self.assertEqual(st, 200)
+        self.assertEqual(st, 400)
         self.assertFalse(r["ok"])
         st, r = self.raw("/api/set", b"{}", {"Content-Length": "-1"})
         self.assertEqual(st, 400)
@@ -1565,7 +1575,7 @@ class R4EdgeTest(unittest.TestCase):
                     {"name": None, "lat": 1, "lon": 1}, {"name": 5, "lat": 1, "lon": 1},
                     {"name": "x", "lat": "1", "lon": 1}, {"name": "x", "lat": 91, "lon": 1}):
             st, r = ok(bad)
-            self.assertEqual((st, r["ok"]), (200, False), bad)
+            self.assertEqual((st, r["ok"]), (400, False), bad)
             self.assertIsInstance(r["error"], str)
         long = "長" * (app.NAME_MAX - 1) + " " + "尾" * 10
         self.assertTrue(ok({"name": long, "lat": 1, "lon": 1})[1]["ok"])

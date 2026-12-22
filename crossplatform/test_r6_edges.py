@@ -92,14 +92,14 @@ class HttpEdgeTest(unittest.TestCase):
         for body in (b"\xff\xfe", BODY.decode().encode("utf-16"), b"\xef\xbb\xbf", b"[" * 50000):
             with self.subTest(body=body[:8]):
                 st, r = self.raw([], body)
-                self.assertEqual((st, r["ok"]), (200, False))
+                self.assertEqual((st, r["ok"]), (400, False))
         self.assertEqual(self.saved(), [])
 
     def test_stalled_body_times_out(self):
         self.assertTrue(app.H.timeout)
         with mock.patch.object(app.H, "timeout", 0.3):
             st, r = self.raw([f"Content-Length: {len(BODY) + 20}"], length=False)
-        self.assertEqual((st, r["ok"]), (200, False))
+        self.assertEqual((st, r["ok"]), (408, False))
         self.assertEqual(self.saved(), [])
 
     def test_lone_surrogate_label_does_not_fail_a_successful_set(self):

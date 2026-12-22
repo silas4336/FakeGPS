@@ -362,13 +362,15 @@ class StoreFailureTest(unittest.TestCase):
             if p == app.BOOKMARKS:
                 raise PermissionError(13, "防毒正在掃描")
             return real(p)
-        with mock.patch.object(Path, "read_bytes", denied):
+        import contextlib
+        import io
+        with mock.patch.object(Path, "read_bytes", denied), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(app.jload(app.BOOKMARKS), [])  # 顯示用：當成空的沒關係
             with self.assertRaises(PermissionError):
                 app.jload(app.BOOKMARKS, strict=True)  # 要改寫的：一定要報錯
-            r = self.call("/api/bookmarks/add", {"name": "新", "lat": 1, "lon": 2})
+            r = self.call("/api/bookmarks/add", {"name": "新", "lat": 1, "lon": 2}, expect=500)
             self.assertFalse(r["ok"])
-            r = self.call("/api/bookmarks/del", {"name": "家0"})
+            r = self.call("/api/bookmarks/del", {"name": "家0"}, expect=500)
             self.assertFalse(r["ok"])
         self.assertEqual(app.jload(app.BOOKMARKS), self.bm)  # 原本 3 筆都還在
         self.assertEqual(app.jload(Path(tempfile.mkdtemp()) / "none.json", strict=True), [])  # 不存在仍是空清單
@@ -402,7 +404,7 @@ class StoreFailureTest(unittest.TestCase):
                 app.save_settings({"restore_on_exit": True})
         self.assertEqual(app.SETTINGS.read_text(encoding="utf-8"), '{"restore_on_exit": false}')
 
-    def call(self, path, body):
+    def call(self, path, body, expect=200):
         """不開伺服器，直接走 handler 的 do_POST（同一套 try/except 與鎖）"""
         h = app.H.__new__(app.H)
         raw = json.dumps(body).encode()
@@ -414,7 +416,7 @@ class StoreFailureTest(unittest.TestCase):
         h._local_only = lambda: True
         h._send = lambda code, b, ctype="application/json": out.update(code=code, body=b)
         h.do_POST()
-        self.assertEqual(out["code"], 200)
+        self.assertEqual(out["code"], expect)
         return out["body"]
 
 

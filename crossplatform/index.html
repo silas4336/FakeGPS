@@ -182,12 +182,12 @@ $('#b-go').onclick=async()=>{if(!picked){toast('請先選一個終點',false);re
   if(run)clearInterval(run.tick);if(routeLine)routeLine.remove();if(mover)mover.remove();
   routeLine=L.polyline(r.path,{color:'#ff9f0a',weight:4,opacity:.85}).addTo(map);map.fitBounds(routeLine.getBounds(),{padding:[40,40]});
   mover=L.circleMarker(r.path[0],{radius:7,color:'#fff',weight:2,fillColor:'#ff9f0a',fillOpacity:1}).addTo(map);
-  const t0=Date.now(),info=(r.distance_m/1000).toFixed(2)+' km · 預估 '+fmtDur(r.duration_s)+(r.truncated?' · ⚠️ 路線過長，只模擬前 '+fmtDur(r.duration_s):'');
+  const t0=Date.now(),info=(r.distance_m/1000).toFixed(2)+' km · 預估 '+fmtDur(r.duration_s)+(r.fallback==='straight'?' · ⚠️ 路線服務無法連線，改走直線':'')+(r.truncated?' · ⚠️ 路線過長，只模擬前 '+fmtDur(r.duration_s):'');
   run={dur:r.duration_s,elapsed:()=>Math.round((Date.now()-t0)/1000),tick:setInterval(()=>{const e=Math.min(run.elapsed(),run.dur);
     mover.setLatLng(r.path[e]);$('#route-bar').style.width=(run.dur?e/run.dur*100:100)+'%';$('#route-meta').textContent=info+' · '+fmtDur(e)+' / '+fmtDur(run.dur);
     if(e>=run.dur)endRun('已抵達終點');},1000)};
   $('#route-meta').textContent=info;$('#route-bar').style.width='0';$('#route-run').hidden=false;$('#b-stop').hidden=false;
-  toast('已送出路線（'+speed+'）');refresh();};
+  toast(r.fallback==='straight'?'⚠️ 路線服務失敗，已改走直線（'+speed+'）':'已送出路線（'+speed+'）');refresh();};
 $('#b-stop').onclick=async()=>{routeReq++;await api('/api/stop',{method:'POST'}).catch(()=>{});endRun('已停止');toast('已停止移動');refresh();};
 
 map=L.map('map').setView([25.0338,121.5645],12);
