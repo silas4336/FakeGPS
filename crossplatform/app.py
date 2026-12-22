@@ -309,9 +309,10 @@ def tunnel_ready():
 
 
 def select_device(udid):
-    if proc_alive(_tunnel["proc"]) and _tunnel["host"]:
+    tun = dict(_tunnel)
+    if proc_alive(tun["proc"]) and tun["host"]:
         return {"ok": False, "error": "已連線中，無法切換裝置（請重新啟動程式後再選）"}
-    if not any(d["udid"] == udid for d in _dev["list"]):
+    if not isinstance(udid, str) or not udid or not any(d["udid"] == udid for d in _dev["list"]):
         return {"ok": False, "error": "找不到這台裝置"}
     _dev["udid"] = udid
     return {"ok": True}
@@ -327,7 +328,8 @@ def _curl_json(url, timeout=15):
     if curl:
         # 回應是 UTF-8（中文路名、地名）；不指定的話繁中 Windows 用 cp950 解，失敗後路線會退回直線
         p = subprocess.run([curl, "-fsS", "-A", "FakeGPS", url], capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=timeout)
+                           encoding="utf-8", errors="replace", timeout=timeout,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         if p.returncode != 0:
             raise RuntimeError(p.stderr.strip() or "curl failed")
         return json.loads(p.stdout)
@@ -344,23 +346,29 @@ def geocode(q, limit=8):
         d = _curl_json(f"https://photon.komoot.io/api/?q={enc}&limit={limit}&lang=default")
         for f in d.get("features", []):
             c = f["geometry"]["coordinates"]
+            if not _valid_lonlat(c):
+                continue
+            lat, lon = float(c[1]), float(c[0])
             pr = f.get("properties", {})
             name = pr.get("name") or ""
             parts = [pr.get(k) for k in ("street", "city", "state", "country") if pr.get(k)]
             label = " · ".join([x for x in [name, ", ".join(parts)] if x]) or name
-            key = (round(c[1], 4), round(c[0], 4))
+            key = (round(lat, 4), round(lon, 4))
             if key in seen:
                 continue
             seen.add(key)
-            results.append({"name": name or label, "label": label, "lat": c[1], "lon": c[0]})
+            results.append({"name": name or label, "label": label, "lat": lat, "lon": lon})
     except Exception as e:  # noqa: BLE001
         errs.append(f"Photon: {e}")
     if not results:
         try:
             d = _curl_json(f"https://nominatim.openstreetmap.org/search?q={enc}&format=json&limit={limit}")
             for r in d:
+                lat, lon = float(r["lat"]), float(r["lon"])
+                if not (_num(lat, 90) and _num(lon, 180)):
+                    continue
                 results.append({"name": r["display_name"].split(",")[0], "label": r["display_name"],
-                                "lat": float(r["lat"]), "lon": float(r["lon"])})
+                                "lat": lat, "lon": lon})
         except Exception as e:  # noqa: BLE001
             errs.append(f"Nominatim: {e}")
     if not results and len(errs) == 2:
@@ -409,6 +417,8 @@ def gpx_points(route, mps, interval=1.0):
     """沿路線每 interval 秒取一點。回傳 (點列, 路線總長 m, 是否因點數上限被截斷)。"""
     if not route:
         raise ValueError("路線沒有任何點")
+    if not _num(mps, 1e6) or mps < 0 or not _num(interval, 1e6) or interval <= 0:
+        raise ValueError("速度或間隔不合法")
     from bisect import bisect_left
     from math import radians, sin, cos, asin, sqrt
     def dist(a, b):
@@ -689,6 +699,7 @@ def _set_location(lat, lon):
     time.sleep(1.0)
     if proc.poll() is not None and proc.returncode != 0:
         detail = _sim_error()
+        _stop_sim()  # 立刻關閉暫存錯誤檔並釋放 Job handle，不留已死的 proc 在 _sim 裡
         return {"ok": False, "error": "設定失敗，tunnel 可能已斷：" + hint_for(detail, "請重新連線"), "detail": detail}
     _last.update(lat=lat, lon=lon)
     # 1 秒內沒報錯只代表指令已送出；無法從手機端回讀位置確認
@@ -697,7 +708,11 @@ def _set_location(lat, lon):
 
 def _spawn_sim(cmd):
     err = tempfile.TemporaryFile()  # 不用 PIPE：長駐程序輸出多時 pipe 會塞住
-    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=err, env=child_env())
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=err, env=child_env())
+    except BaseException:
+        err.close()
+        raise
     _attach_job(proc)
     _sim["proc"], _sim["err"] = proc, err
     return _sim["proc"]
@@ -1101,6 +1116,7 @@ class H(BaseHTTPRequestHandler):
         # 不讓任何網頁嵌入（舊瀏覽器沒有 Sec-Fetch-Dest，靠這兩個擋）
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self.wfile.write(data)
 
@@ -1143,8 +1159,8 @@ class H(BaseHTTPRequestHandler):
                     data = load_settings()
                 return self._send(200, data)
             if u.path == "/api/search":
-                q = urllib.parse.parse_qs(u.query).get("q", [""])[0]
-                if not q.strip():
+                q = urllib.parse.parse_qs(u.query).get("q", [""])[0].strip()[:200]
+                if not q:
                     return self._send(200, {"ok": True, "results": []})
                 try:
                     return self._send(200, {"ok": True, "results": geocode(q)})

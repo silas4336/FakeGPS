@@ -523,5 +523,130 @@ class RouteGpxOrderTest(StateTest):
         self.assertIsNone(old_proc.poll())
 
 
+class DeepAuditTest(HttpTest):
+    def test_spawn_sim_closes_tempfile_on_popen_error(self):
+        opened = []
+        real_tmp = app.tempfile.TemporaryFile
+
+        def spy_tmp(*a, **kw):
+            f = real_tmp(*a, **kw)
+            opened.append(f)
+            return f
+
+        with mock.patch.object(app.tempfile, "TemporaryFile", side_effect=spy_tmp), \
+                mock.patch.object(app.subprocess, "Popen", side_effect=FileNotFoundError("no binary")):
+            with self.assertRaises(FileNotFoundError):
+                app._spawn_sim(["nonexistent"])
+        self.assertEqual(len(opened), 1)
+        self.assertTrue(opened[0].closed)
+
+    def test_set_location_failure_closes_err_file_and_clears_sim(self):
+        app._tunnel.update(proc=FakeProc(), host="fd00::1", port="51234", mounted=True)
+        err_file = app.tempfile.TemporaryFile()
+        err_file.write(b"ConnectionResetError\n")
+        dead = FakeProc()
+        dead.returncode = 1
+
+        def fake_spawn(cmd):
+            app._sim["proc"], app._sim["err"] = dead, err_file
+            return dead
+
+        with mock.patch.object(app, "_spawn_sim", side_effect=fake_spawn), \
+                mock.patch.object(app.time, "sleep"):
+            r = app.set_location(25.0, 121.5)
+        self.assertFalse(r["ok"])
+        self.assertIn("ConnectionResetError", r["detail"])
+        self.assertTrue(err_file.closed)
+        self.assertIsNone(app._sim["proc"])
+        self.assertIsNone(app._sim["err"])
+
+    def test_select_device_rejects_empty_or_non_str_udid(self):
+        app._dev["list"] = [{"udid": None, "name": "broken", "version": "18"},
+                            {"udid": "U1", "name": "ok", "version": "18"}]
+        for bad in (None, "", 123, ["U1"]):
+            with self.subTest(bad=bad):
+                self.assertFalse(app.select_device(bad)["ok"])
+        self.assertTrue(app.select_device("U1")["ok"])
+
+    def test_geocode_filters_invalid_coords_and_caps_query_len(self):
+        photon_resp = {"features": [
+            {"geometry": {"coordinates": [float("nan"), 25.0]}, "properties": {"name": "bad1"}},
+            {"geometry": {"coordinates": [200.0, 25.0]}, "properties": {"name": "bad2"}},
+            {"geometry": {"coordinates": [121.5645, 25.0338]}, "properties": {"name": "101"}},
+        ]}
+        with mock.patch.object(app, "_curl_json", return_value=photon_resp):
+            res = app.geocode("101")
+        self.assertEqual(len(res), 1)
+        self.assertEqual(res[0]["name"], "101")
+
+        seen_q = []
+        with mock.patch.object(app, "geocode", side_effect=lambda q: (seen_q.append(q), [])[1]):
+            st, h, _ = self.get("/api/search?q=" + "a" * 500)
+        self.assertEqual(st, 200)
+        self.assertEqual(h["X-Content-Type-Options"], "nosniff")
+        self.assertEqual(len(seen_q[0]), 200)
+
+    def test_gpx_points_rejects_nan_or_invalid_speed_interval(self):
+        route = [(25.0, 121.5), (25.001, 121.5)]
+        for mps, iv in ((float("nan"), 1.0), (float("inf"), 1.0), (-1.0, 1.0), (1.4, 0.0), (1.4, -1.0), (1.4, float("nan"))):
+            with self.subTest(mps=mps, iv=iv), self.assertRaises(ValueError):
+                app.gpx_points(route, mps, iv)
+
+    def test_frontend_nudge_bounds_toast_timer_and_500_resilience(self):
+        import json
+        import shutil
+        if not shutil.which("node"):
+            self.skipTest("需要 node")
+        js = r"""
+const fs=require('fs'),html=fs.readFileSync(process.argv[1],'utf8');
+const src=html.slice(html.lastIndexOf('<script>')+8,html.lastIndexOf('</script>'));
+const any=()=>new Proxy(function(){},{get:(t,k)=>k===Symbol.toPrimitive?()=>'1':k===Symbol.iterator?undefined:k in t?t[k]:(t[k]=any()),apply:()=>any(),set:(t,k,v)=>{t[k]=v;return true;}});
+const els={},document={querySelector:s=>els[s]??=any(),querySelectorAll:()=>[],createElement:any,addEventListener(){},activeElement:any()};
+let cleared=0,tid=1;
+const setTimeout_=()=>++tid, clearTimeout_=id=>{if(id)cleared++;};
+let mode='ok';
+const fetch=async(p)=>({json:async()=>{
+  if(mode==='500')return {ok:false,error:'internal server error'};
+  if(p==='/api/settings')return {restore_on_exit:true};
+  if(p==='/api/bookmarks')return {bookmarks:[],recents:[]};
+  return {os:'Windows',device_connected:false,devices:[],tunnel_up:false,simulating:false};
+}});
+const run=new Function('document','L','fetch','setInterval','setTimeout','clearTimeout','prompt','Option',
+  src+';return {pick,nudge,toast,refresh,loadBM,loadSettings};');
+(async()=>{
+  const pg=run(document,any(),fetch,()=>0,setTimeout_,clearTimeout_,()=>'',any());
+  els['#restore-exit'].checked=true;
+  // 1. 極點與跨換日線 nudge 不得溢位或 NaN
+  document.querySelector('#nudge-m').value='999999';
+  pg.pick(90, 179.9999, 'pole');
+  pg.nudge(1, 1);
+  const lat1=parseFloat(els['#lat'].value), lon1=parseFloat(els['#lon'].value);
+  document.querySelector('#nudge-m').value='-100';
+  pg.pick(-90, -179.9999, 'spole');
+  pg.nudge(-1, -1);
+  const lat2=parseFloat(els['#lat'].value), lon2=parseFloat(els['#lon'].value);
+  // 2. 連續 toast 應清除舊 timer
+  pg.toast('a'); pg.toast('b');
+  // 3. 500 JSON 不應丟 TypeError 或洗掉 restore-exit
+  mode='500';
+  await pg.refresh();
+  await pg.loadBM();
+  await pg.loadSettings();
+  await new Promise(r=>setImmediate(r));
+  console.log(JSON.stringify({lat1,lon1,lat2,lon2,cleared,checked:els['#restore-exit'].checked,hint:els['#hint'].textContent}));
+  process.exit(0);
+})().catch(e=>{console.error(e);process.exit(1);});
+"""
+        p = subprocess.run(["node", "-e", js, str(Path(app.__file__).resolve().parent / "index.html")],
+                           capture_output=True, encoding="utf-8", timeout=20)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        out = json.loads(p.stdout)
+        self.assertTrue(-90 <= out["lat1"] <= 90 and -180 <= out["lon1"] <= 180, out)
+        self.assertTrue(-90 <= out["lat2"] <= 90 and -180 <= out["lon2"] <= 180, out)
+        self.assertGreaterEqual(out["cleared"], 1)
+        self.assertTrue(out["checked"])
+        self.assertIn("伺服器內部錯誤", out["hint"])
+
+
 if __name__ == "__main__":
     unittest.main()
