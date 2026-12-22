@@ -265,5 +265,47 @@ class StatusAndGetErrorTest(HttpTest):
         self.assertIn("RuntimeError: secret boom", buf.getvalue())
 
 
+class ClearLockTest(StateTest):
+    def test_clear_and_shutdown_do_not_hold_sim_lock_during_run(self):
+        for fn_name in ("clear_location", "shutdown"):
+            with self.subTest(fn=fn_name):
+                app._tunnel.update(proc=FakeProc(), host="fd00::1", port="51234", mounted=True)
+                started, release = threading.Event(), threading.Event()
+                seen_timeout = []
+
+                def slow_run(args, timeout=90):
+                    seen_timeout.append(timeout)
+                    started.set()
+                    release.wait(5)
+                    return 0, "", ""
+
+                res = {}
+                with mock.patch.object(app, "run", side_effect=slow_run):
+                    t = threading.Thread(target=lambda: res.update(r=getattr(app, fn_name)()))
+                    t.start()
+                    self.assertTrue(started.wait(5))
+                    # 另一執行緒此時應可立即取得 _sim_lock（不能被阻塞）
+                    got = app._sim_lock.acquire(blocking=False)
+                    if got:
+                        app._sim_lock.release()
+                    release.set()
+                    t.join(5)
+                self.assertTrue(got, f"{fn_name} 執行 run() 期間仍佔著 _sim_lock")
+                self.assertEqual(seen_timeout, [app.CLEAR_TIMEOUT])
+                self.assertEqual(res["r"], {"ok": True})
+
+    def test_clear_superseded_by_concurrent_operation(self):
+        app._tunnel.update(proc=FakeProc(), host="fd00::1", port="51234", mounted=True)
+
+        def during_clear(args, timeout=90):
+            app.bump_route_gen()  # 模擬清除期間使用者又送了 /api/set 或 /api/route
+            return 0, "", ""
+
+        with mock.patch.object(app, "run", side_effect=during_clear):
+            r = app.clear_location()
+        self.assertFalse(r["ok"])
+        self.assertTrue(r.get("superseded"))
+
+
 if __name__ == "__main__":
     unittest.main()

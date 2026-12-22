@@ -715,19 +715,27 @@ def _stop_sim():
     _sim.update(proc=None, err=None, started=None, duration=None, path=None)
 
 
+CLEAR_TIMEOUT = 15  # 秒；手機卡住時清除不該佔太久（原本用 run 預設 90 秒且鎖住 _sim_lock）
+
+
 def clear_location():
-    bump_route_gen()
+    gen = bump_route_gen()
+    return _clear_location(gen=gen)
+
+
+def _clear_location(gen=None):
+    # 只在鎖裡停掉舊模擬與取 RSD 快照；耗時的子程序移到鎖外，避免 /api/set、/api/stop、shutdown 全部卡住（F4）
     with _sim_lock:
-        return _clear_location()
-
-
-def _clear_location():
-    stop_sim()
-    if not _tunnel["host"]:  # 原本回 ok，畫面顯示「已恢復真實 GPS」，其實什麼都沒送（手機可能還停在上次的假位置）
-        return {"ok": False, "error": "還沒連線手機，沒辦法清除：請先連線再按一次"}
-    if tunnel_lost():  # 送不到手機；照樣跑會佔著鎖等 run() 逾時（最多 90 秒），期間連重新連線都卡住
-        return {"ok": False, "error": "清除位置失敗，連線已中斷：請重新連線後再清除"}
-    rc, out, err = run(rsd_args(["clear"]))
+        _stop_sim()
+        tun = dict(_tunnel)
+        if not tun["host"]:  # 原本回 ok，畫面顯示「已恢復真實 GPS」，其實什麼都沒送（手機可能還停在上次的假位置）
+            return {"ok": False, "error": "還沒連線手機，沒辦法清除：請先連線再按一次"}
+        if tunnel_lost():  # 送不到手機；照樣跑會等 run() 逾時
+            return {"ok": False, "error": "清除位置失敗，連線已中斷：請重新連線後再清除"}
+        args = ["developer", "dvt", "simulate-location", "clear", "--rsd", tun["host"], str(tun["port"])]
+    rc, out, err = run(args, timeout=CLEAR_TIMEOUT)
+    if gen is not None and _route["gen"] != gen:
+        return {"ok": False, "superseded": True, "error": "清除期間有新的操作（設定位置、路線或停止），清除結果已過時"}
     if rc != 0:  # 原本不看結果一律回 ok，手機其實還停在假位置
         detail = (out + err).strip()
         return {"ok": False, "error": "清除位置失敗，tunnel 可能已斷：" + hint_for(detail, "請重新連線後再清除"),
@@ -753,16 +761,19 @@ def shutdown():
     回傳清除結果（沒清就是 None），清除失敗只印出來，照樣把子程序收掉；tunnel 已經斷了就不送清除，直接回報失敗。"""
     restored = None
     try:
+        bump_route_gen()
         with _sim_lock:
-            restore = load_settings()["restore_on_exit"] and _tunnel["host"]
-            if restore and proc_alive(_tunnel["proc"]):
-                restored = _clear_location()
-            else:
-                stop_sim()
-                if restore:  # tunnel 已經斷了：清除指令送不到手機，照樣跑只會等 run() 逾時（最多 90 秒）才失敗
-                    restored = {"ok": False, "error": "tunnel 已中斷，沒辦法恢復真實位置：重新連線後按清除，或重開手機的定位 app"}
-            if restored and not restored["ok"]:
-                print("關閉時恢復真實位置失敗：" + restored["error"])
+            tun = dict(_tunnel)
+            restore = bool(load_settings()["restore_on_exit"] and tun["host"])
+            can_clear = restore and proc_alive(tun["proc"])
+            if not can_clear:
+                _stop_sim()
+        if can_clear:
+            restored = _clear_location()
+        elif restore:  # tunnel 已經斷了：清除指令送不到手機，照樣跑只會等 run() 逾時才失敗
+            restored = {"ok": False, "error": "tunnel 已中斷，沒辦法恢復真實位置：重新連線後按清除，或重開手機的定位 app"}
+        if restored and not restored["ok"]:
+            print("關閉時恢復真實位置失敗：" + restored["error"])
     finally:  # 恢復到一半又按一次 Ctrl+C 也要收掉 tunnel：它收不到 Ctrl+C，不收就一直留在背景
         p = _tunnel["proc"]
         # 先清掉紀錄再收：連線中的執行緒看到 proc 換了，就不會接著開下一種 tunnel
