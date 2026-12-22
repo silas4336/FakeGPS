@@ -202,5 +202,68 @@ class ProcessTreeTest(StateTest):
         self.assertIsNotNone(fp.poll())
 
 
+class StatusAndGetErrorTest(HttpTest):
+    def test_status_snapshot_survives_sim_cleared_mid_call(self):
+        # 模擬舊版競態：proc_alive 剛判斷完活著，另一執行緒把 _sim["started"] 清成 None
+        fp = FakeProc()
+        app._sim.update(proc=fp, err=None, started=time.monotonic() - 5, duration=60, path=[(25.0, 121.5)])
+        real_alive = app.proc_alive
+
+        def clear_on_check(p):
+            ok = real_alive(p)
+            if p is fp:
+                app._sim.update(proc=None, started=None, duration=None, path=None)
+            return ok
+
+        with mock.patch.object(app, "proc_alive", side_effect=clear_on_check):
+            st = app.status()
+        self.assertTrue(st["simulating"])
+        self.assertIsInstance(st["route_elapsed"], int)
+        self.assertEqual(st["route_duration"], 60)
+
+    def test_status_concurrent_with_stop_sim_never_raises(self):
+        stop = threading.Event()
+        errors = []
+
+        def toggle():
+            while not stop.is_set():
+                app._sim.update(proc=FakeProc(), err=None, started=time.monotonic() - 2, duration=30, path=[(25.0, 121.5)])
+                app._sim.update(proc=None, err=None, started=None, duration=None, path=None)
+
+        def poll():
+            for _ in range(400):
+                try:
+                    st = app.status()
+                    if not st["simulating"]:
+                        self.assertIsNone(st["route_elapsed"])
+                        self.assertIsNone(st["route_duration"])
+                except Exception as e:
+                    errors.append(e)
+
+        t1 = threading.Thread(target=toggle)
+        t2 = threading.Thread(target=poll)
+        t1.start()
+        t2.start()
+        t2.join(10)
+        stop.set()
+        t1.join(5)
+        self.assertEqual(errors, [])
+
+    def test_do_get_internal_error_returns_500_json_without_dropping(self):
+        import contextlib
+        import io
+        import json
+        buf = io.StringIO()
+        with mock.patch.object(app, "status", side_effect=RuntimeError("secret boom")), \
+                contextlib.redirect_stderr(buf):
+            st, h, body = self.get("/api/status")
+        self.assertEqual(st, 500)
+        self.assertEqual(h["X-Frame-Options"], "DENY")
+        data = json.loads(body)
+        self.assertEqual(data, {"ok": False, "error": "internal server error"})
+        self.assertNotIn("secret boom", body)
+        self.assertIn("RuntimeError: secret boom", buf.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

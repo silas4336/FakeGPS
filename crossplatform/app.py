@@ -22,6 +22,7 @@ import tempfile
 import sys
 import threading
 import time
+import traceback
 import urllib.parse
 import weakref
 import webbrowser
@@ -295,7 +296,8 @@ def device(fresh=False):
 def tunnel_ready():
     """tunnel 活著而且 DDI 掛好了才算可設位置。只看 tunnel 的話，掛載失敗時畫面會顯示已連線、
     連線鈕被停用，使用者沒辦法照提示「再按一次連線重試」"""
-    return bool(proc_alive(_tunnel["proc"]) and _tunnel["host"] and _tunnel["mounted"])
+    tun = dict(_tunnel)
+    return bool(proc_alive(tun["proc"]) and tun["host"] and tun["mounted"])
 
 
 def select_device(udid):
@@ -736,10 +738,11 @@ def _clear_location():
 def tunnel_lost():
     """tunnel 建好過、之後子程序自己結束（拔線、手機鎖定、pymobiledevice3 當掉）：回傳結束碼和最後幾行輸出；否則 None。
     原本這段輸出讀完就丟，畫面只會從「已連線」變回「未連線」，查不到為什麼斷"""
-    p = _tunnel["proc"]
-    if not _tunnel["host"] or p is None or p.poll() is None:
+    tun = dict(_tunnel)
+    p = tun["proc"]
+    if not tun["host"] or p is None or p.poll() is None:
         return None
-    detail = "\n".join(_tunnel["tail"] or [])
+    detail = "\n".join(list(tun["tail"] or []))
     return {"code": p.returncode, "detail": detail, "hint": hint_for(detail, "USB 可能鬆了或手機鎖定了，請重新連線")}
 
 
@@ -772,23 +775,29 @@ def shutdown():
 
 
 def status():
+    tun = dict(_tunnel)
     tunnel_up = tunnel_ready()
     # tunnel 活著就代表裝置在，不必再偵測；否則用快取（最多 DEVICE_TTL 秒重偵測一次）
-    dev = _tunnel.get("dev") if tunnel_up else device()
+    dev = tun.get("dev") if tunnel_up else device()
+    # 快照 _sim 與 _last：避免在判斷 started != None 與相減之間被 /api/stop 清成 None 丟 TypeError（F3）
+    sim = dict(_sim)
+    sim_alive = proc_alive(sim["proc"])
+    started = sim["started"]
+    last = dict(_last)
     return {
         "os": platform.system(),
         "device_connected": bool(dev),
         "device_name": dev["name"] if dev else None,
         "device_udid": dev["udid"] if dev else None,
-        "devices": _dev["list"],
+        "devices": list(_dev["list"]),
         "tunnel_up": tunnel_up,
         "tunnel_lost": tunnel_lost(),
-        "simulating": bool(proc_alive(_sim["proc"])),
-        "step": _tunnel["step"],
-        "last": _last if _last["lat"] is not None else None,
-        "route_elapsed": (round(max(0.0, time.monotonic() - _sim["started"]))
-                          if _sim["started"] is not None and proc_alive(_sim["proc"]) else None),
-        "route_duration": _sim["duration"] if proc_alive(_sim["proc"]) else None,
+        "simulating": bool(sim_alive),
+        "step": tun["step"],
+        "last": last if last["lat"] is not None else None,
+        "route_elapsed": (round(max(0.0, time.monotonic() - started))
+                          if started is not None and sim_alive else None),
+        "route_duration": sim["duration"] if sim_alive else None,
     }
 
 
@@ -1024,23 +1033,27 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self._local_only():
             return None
-        u = urllib.parse.urlparse(self.path)
-        if u.path in ("/", "/index.html"):
-            return self._send(200, (APP_DIR / "index.html").read_text(encoding="utf-8"), "text/html")
-        if u.path == "/api/status":
-            return self._send(200, status())
-        if u.path == "/api/bookmarks":
-            with _store_lock:  # 跟寫入排隊：Windows 上讀的時候開著檔，寫入的 os.replace 會被拒
-                data = {"bookmarks": jload(BOOKMARKS), "recents": jload(RECENTS)}
-            return self._send(200, data)
-        if u.path == "/api/settings":
-            with _store_lock:
-                data = load_settings()
-            return self._send(200, data)
-        if u.path == "/api/search":
-            q = urllib.parse.parse_qs(u.query).get("q", [""])[0]
-            return self._send(200, {"results": geocode(q) if q.strip() else []})
-        return self._send(404, {"error": "not found"})
+        try:
+            u = urllib.parse.urlparse(self.path)
+            if u.path in ("/", "/index.html"):
+                return self._send(200, (APP_DIR / "index.html").read_text(encoding="utf-8"), "text/html")
+            if u.path == "/api/status":
+                return self._send(200, status())
+            if u.path == "/api/bookmarks":
+                with _store_lock:  # 跟寫入排隊：Windows 上讀的時候開著檔，寫入的 os.replace 會被拒
+                    data = {"bookmarks": jload(BOOKMARKS), "recents": jload(RECENTS)}
+                return self._send(200, data)
+            if u.path == "/api/settings":
+                with _store_lock:
+                    data = load_settings()
+                return self._send(200, data)
+            if u.path == "/api/search":
+                q = urllib.parse.parse_qs(u.query).get("q", [""])[0]
+                return self._send(200, {"results": geocode(q) if q.strip() else []})
+            return self._send(404, {"error": "not found"})
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
+            return self._send(500, {"ok": False, "error": "internal server error"})
 
     def do_POST(self):
         if not self._local_only():
