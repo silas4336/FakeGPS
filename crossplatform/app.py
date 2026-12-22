@@ -9,6 +9,7 @@
   macOS/Linux: sudo python3 app.py
 """
 import collections
+import ctypes
 import hashlib
 import json
 import os
@@ -22,6 +23,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import weakref
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -66,7 +68,168 @@ _store_lock = threading.Lock()  # 書籤／最近使用「讀 → 改 → 寫」
 NAME_MAX = 80
 
 
-# ───────── shell ─────────
+# ───────── shell & process tree ─────────
+_POPEN_CLS = subprocess.Popen
+_proc_jobs = {}  # id(proc) -> (job_handle, finalizer)
+_proc_jobs_lock = threading.Lock()
+
+if IS_WIN:
+    from ctypes import wintypes
+
+    class _IO_COUNTERS(ctypes.Structure):
+        _fields_ = [
+            ("ReadOperationCount", ctypes.c_uint64),
+            ("WriteOperationCount", ctypes.c_uint64),
+            ("OtherOperationCount", ctypes.c_uint64),
+            ("ReadTransferCount", ctypes.c_uint64),
+            ("WriteTransferCount", ctypes.c_uint64),
+            ("OtherTransferCount", ctypes.c_uint64),
+        ]
+
+    class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+            ("IoInfo", _IO_COUNTERS),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    _k32.CreateJobObjectW.restype = wintypes.HANDLE
+    _k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    _k32.SetInformationJobObject.restype = wintypes.BOOL
+    _k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    _k32.AssignProcessToJobObject.restype = wintypes.BOOL
+    _k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    _k32.TerminateJobObject.restype = wintypes.BOOL
+    _k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    _k32.OpenProcess.restype = wintypes.HANDLE
+    _k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _k32.CloseHandle.restype = wintypes.BOOL
+    _JOB_KILL_ON_CLOSE = 0x2000
+    _JOB_EXTENDED_LIMIT_INFO = 9
+    _PROC_ASSIGN_ACCESS = 0x0101  # PROCESS_SET_QUOTA | PROCESS_TERMINATE
+
+
+def _close_job_handle(job):
+    if IS_WIN and job:
+        _k32.CloseHandle(job)
+
+
+def _attach_job(proc):
+    """Windows 上替子程序建專屬 Job Object（JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE）：
+    PyInstaller --onefile 會先起 bootloader 再開真 Python 孫程序，單靠 terminate() 只殺 bootloader 會留孤兒；
+    綁上 Job 後，TerminateJobObject 或主程式意外關閉時，整棵程序樹都會被作業系統一起收掉。"""
+    if not IS_WIN or not isinstance(proc, _POPEN_CLS):
+        return False
+    pid = getattr(proc, "pid", None)
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    job = _k32.CreateJobObjectW(None, None)
+    if not job:
+        return False
+    info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+    info.BasicLimitInformation.LimitFlags = _JOB_KILL_ON_CLOSE
+    if not _k32.SetInformationJobObject(job, _JOB_EXTENDED_LIMIT_INFO, ctypes.byref(info), ctypes.sizeof(info)):
+        _k32.CloseHandle(job)
+        return False
+    hproc = _k32.OpenProcess(_PROC_ASSIGN_ACCESS, False, pid)
+    if not hproc:
+        _k32.CloseHandle(job)
+        return False
+    try:
+        ok = bool(_k32.AssignProcessToJobObject(job, hproc))
+    finally:
+        _k32.CloseHandle(hproc)
+    if not ok:
+        _k32.CloseHandle(job)
+        return False
+    fin = weakref.finalize(proc, _close_job_handle, job)
+    with _proc_jobs_lock:
+        _proc_jobs[id(proc)] = (job, fin)
+    return True
+
+
+def _pop_job(proc):
+    with _proc_jobs_lock:
+        entry = _proc_jobs.pop(id(proc), None)
+    if entry is None:
+        return None
+    job, fin = entry
+    fin.detach()
+    return job
+
+
+def _release_job(proc):
+    job = _pop_job(proc)
+    if job:
+        _close_job_handle(job)
+
+
+def _close_pipes(proc):
+    for s in (getattr(proc, "stdin", None), getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
+        if s is not None and not getattr(s, "closed", False):
+            s.close()
+
+
+def _kill_tree(proc, timeout=5):
+    """收掉子程序（含其衍生的整個程序樹），並釋放 Job handle。"""
+    if proc is None:
+        return
+    job = _pop_job(proc)
+    try:
+        if job:
+            if IS_WIN:
+                _k32.TerminateJobObject(job, 1)
+            try:
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                if proc_alive(proc):
+                    proc.kill()
+                    proc.wait()
+            return
+        if proc_alive(proc):
+            # Windows 且沒有 Job（Assign 失敗等降級路徑）：先用 taskkill /T /F 收整棵樹，再保底 terminate/kill
+            pid = getattr(proc, "pid", None)
+            if IS_WIN and isinstance(proc, _POPEN_CLS) and isinstance(pid, int) and pid > 0:
+                taskkill = shutil.which("taskkill")
+                if taskkill:
+                    try:
+                        subprocess.run(
+                            [taskkill, "/T", "/F", "/PID", str(pid)],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                        )
+                    except (OSError, subprocess.TimeoutExpired):
+                        proc.kill()
+            if proc_alive(proc):
+                proc.terminate()
+            try:
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+    finally:
+        if job:
+            _close_job_handle(job)
+
+
 def child_env():
     """pymobiledevice3 子程序一律輸出 UTF-8。繁中 Windows 預設 cp950：手機名稱有 emoji 時會被寫成 \\U0001f4f1，
     不是合法 JSON，detect_devices 解不開，畫面永遠是「未偵測到手機」（12/10 r6）"""
@@ -74,12 +237,28 @@ def child_env():
 
 
 def run(args, timeout=90):
+    proc = None
     try:
-        p = subprocess.run(pmd3(*args), capture_output=True, text=True, encoding="utf-8", errors="replace",
-                           env=child_env(), timeout=timeout)
-        return p.returncode, p.stdout, p.stderr
+        proc = subprocess.Popen(pmd3(*args), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, encoding="utf-8", errors="replace", env=child_env())
+        _attach_job(proc)
+        out, err = proc.communicate(timeout=timeout)
+        return proc.returncode, out, err
+    except subprocess.TimeoutExpired:
+        _kill_tree(proc)
+        return 1, "", f"Command timed out after {timeout} seconds"
     except Exception as e:  # noqa: BLE001
+        if proc is not None:
+            _kill_tree(proc)
         return 1, "", str(e)
+    except BaseException:
+        if proc is not None:
+            _kill_tree(proc)
+        raise
+    finally:
+        if proc is not None:
+            _close_pipes(proc)
+            _release_job(proc)
 
 
 def detect_devices():
@@ -400,13 +579,14 @@ def _start_tunnel():
             proc = subprocess.Popen(pmd3(*cmd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                     encoding="utf-8", errors="replace", env=child_env(),
                                     creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+            _attach_job(proc)
             _tunnel.update(proc=proc, host=None, mounted=False, tail=collections.deque(maxlen=TUNNEL_TAIL))
             rsd, lines, why = wait_for_rsd(proc, TUNNEL_TIMEOUT, _tunnel["tail"])
             if rsd:
                 break
-            if proc_alive(proc):
-                proc.kill()
-            proc.wait()  # 收掉子程序，不留殭屍
+            _kill_tree(proc)
+            if proc.poll() is None:
+                proc.wait()  # 收掉子程序，不留殭屍
             if _tunnel["proc"] is not proc:  # 連線中途關程式：shutdown() 收掉的，不能再開下一種，會變成孤兒
                 return _fail("tunnel", "程式正在關閉，已取消連線")
             outputs.append("$ pymobiledevice3 " + " ".join(cmd) + "\n" + "\n".join(lines))
@@ -451,7 +631,9 @@ def _set_location(lat, lon):
 
 def _spawn_sim(cmd):
     err = tempfile.TemporaryFile()  # 不用 PIPE：長駐程序輸出多時 pipe 會塞住
-    _sim["proc"], _sim["err"] = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=err, env=child_env()), err
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=err, env=child_env())
+    _attach_job(proc)
+    _sim["proc"], _sim["err"] = proc, err
     return _sim["proc"]
 
 
@@ -518,16 +700,14 @@ def stop_sim():
 
 
 def _stop_sim():
-    if proc_alive(_sim["proc"]):
-        _sim["proc"].terminate()
-        try:
-            _sim["proc"].wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            _sim["proc"].kill()
-            _sim["proc"].wait()
+    p = _sim["proc"]
+    if proc_alive(p):
+        _kill_tree(p)
         if _sim.get("path"):  # 路線中途停下：最近位置是當下走到的點，不是終點
-            p = _sim["path"][route_index(_sim["started"], len(_sim["path"]))]
-            _last.update(lat=p[0], lon=p[1])
+            pt = _sim["path"][route_index(_sim["started"], len(_sim["path"]))]
+            _last.update(lat=pt[0], lon=pt[1])
+    elif p is not None:
+        _release_job(p)
     if _sim["err"]:
         _sim["err"].close()
     _sim.update(proc=None, err=None, started=None, duration=None, path=None)
@@ -585,12 +765,9 @@ def shutdown():
         # 先清掉紀錄再收：連線中的執行緒看到 proc 換了，就不會接著開下一種 tunnel
         _tunnel.update(proc=None, host=None, port=None, step=None, mounted=False)
         if proc_alive(p):
-            p.terminate()
-            try:
-                p.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                p.kill()
-                p.wait()
+            _kill_tree(p)
+        elif p is not None:
+            _release_job(p)
     return restored
 
 

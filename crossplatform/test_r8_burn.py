@@ -1,14 +1,20 @@
 """2026-12-22 第八輪：點擊劫持、關閉競態、子程序樹、清除不佔鎖、斷線後的狀態、網頁顯示與實際不一致。
 只用標準庫、不接手機、不連網；子程序都是假的 pymobiledevice3 或無害的 python -c。
 執行：cd crossplatform && py -m unittest test_r8_burn -v"""
+import ctypes
 import http.client
+import os
+import subprocess
+import sys
 import threading
+import time
 import unittest
 from http.server import ThreadingHTTPServer
+from pathlib import Path
 from unittest import mock
 
 import app
-from test_r6_edges import StateTest
+from test_r6_edges import FakeProc, StateTest
 
 
 class HttpTest(StateTest):
@@ -78,6 +84,122 @@ class EmbedTest(HttpTest):
                 s.sendall(req)
                 resp = s.recv(4096)
                 self.assertTrue(resp.startswith(b"HTTP/1.0 403"), resp[:60])
+
+
+def _win_pid_alive(pid):
+    """回傳 Windows 上某個 PID 是否仍在執行中（不依賴外部工具）。"""
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    k32.OpenProcess.restype = ctypes.c_void_p
+    k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+    k32.GetExitCodeProcess.restype = ctypes.c_int
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    h = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return False
+    try:
+        code = ctypes.c_uint32(0)
+        if not k32.GetExitCodeProcess(h, ctypes.byref(code)):
+            return False
+        return code.value == 259  # STILL_ACTIVE
+    finally:
+        k32.CloseHandle(h)
+
+
+def _wait_pid_gone(pid, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not _win_pid_alive(pid):
+            return True
+        time.sleep(0.05)
+    return not _win_pid_alive(pid)
+
+
+# 模擬 PyInstaller --onefile：parent（bootloader）開一個長駐的孫程序（真正 python），把孫程序 PID 印出／寫檔
+GRANDCHILD_SPAWNER = (
+    "import subprocess, sys, time; "
+    "gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+    "open(sys.argv[1], 'w').write(str(gc.pid)) if len(sys.argv) > 1 else print(gc.pid, flush=True); "
+    "time.sleep(60)"
+)
+
+
+class ProcessTreeTest(StateTest):
+    @unittest.skipUnless(sys.platform == "win32", "Windows Job Object / taskkill 程序樹測試")
+    def test_kill_tree_with_job_kills_grandchild(self):
+        pid_file = self.tmp / "gc1.pid"
+        p = subprocess.Popen([sys.executable, "-c", GRANDCHILD_SPAWNER, str(pid_file)],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(app._kill_tree, p)
+        self.assertTrue(app._attach_job(p))
+        deadline = time.monotonic() + 10
+        while not pid_file.exists() or not pid_file.read_text().strip():
+            self.assertLess(time.monotonic(), deadline, "孫程序沒啟動")
+            time.sleep(0.05)
+        gc_pid = int(pid_file.read_text().strip())
+        self.assertTrue(_win_pid_alive(gc_pid))
+        app._kill_tree(p)
+        self.assertIsNotNone(p.poll())
+        self.assertTrue(_wait_pid_gone(gc_pid), f"孫程序 {gc_pid} 成了孤兒")
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows Job Object / taskkill 程序樹測試")
+    def test_kill_tree_fallback_taskkill_kills_grandchild(self):
+        pid_file = self.tmp / "gc2.pid"
+        p = subprocess.Popen([sys.executable, "-c", GRANDCHILD_SPAWNER, str(pid_file)],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(app._kill_tree, p)
+        # 故意不呼叫 _attach_job：模擬 AssignProcessToJobObject 失敗時的 taskkill /T /F 降級路徑
+        deadline = time.monotonic() + 10
+        while not pid_file.exists() or not pid_file.read_text().strip():
+            self.assertLess(time.monotonic(), deadline, "孫程序沒啟動")
+            time.sleep(0.05)
+        gc_pid = int(pid_file.read_text().strip())
+        self.assertTrue(_win_pid_alive(gc_pid))
+        app._kill_tree(p)
+        self.assertIsNotNone(p.poll())
+        self.assertTrue(_wait_pid_gone(gc_pid), f"taskkill 降級後孫程序 {gc_pid} 仍是孤兒")
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows Job Object 關主程序時自動收樹")
+    def test_job_object_kills_tree_when_host_exits_abruptly(self):
+        # 啟動中繼主程序：它把 child(+grandchild) 綁進 app._attach_job 後直接 os._exit(0)
+        pids_file = self.tmp / "pids.txt"
+        gc_file = self.tmp / "gc3.pid"
+        host_code = (
+            "import os, subprocess, sys, time\n"
+            f"sys.path.insert(0, {str(Path(app.__file__).resolve().parent)!r})\n"
+            "import app\n"
+            f"p = subprocess.Popen([sys.executable, '-c', {GRANDCHILD_SPAWNER!r}, {str(gc_file)!r}], "
+            "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "if not app._attach_job(p): raise SystemExit(2)\n"
+            "deadline = time.monotonic() + 10\n"
+            f"while not os.path.exists({str(gc_file)!r}) or not open({str(gc_file)!r}).read().strip():\n"
+            "    if time.monotonic() >= deadline: raise SystemExit(3)\n"
+            "    time.sleep(0.05)\n"
+            f"open({str(pids_file)!r}, 'w').write(f'{{p.pid}},' + open({str(gc_file)!r}).read().strip())\n"
+            "os._exit(0)\n"
+        )
+        host = subprocess.run([sys.executable, "-c", host_code], capture_output=True, text=True, timeout=20)
+        self.assertEqual(host.returncode, 0, host.stderr)
+        c_pid, gc_pid = [int(x) for x in pids_file.read_text().strip().split(",")]
+        self.assertTrue(_wait_pid_gone(c_pid), f"主程序結束後子程序 {c_pid} 還活著")
+        self.assertTrue(_wait_pid_gone(gc_pid), f"主程序結束後孫程序 {gc_pid} 還活著")
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows run() 逾時收程序樹")
+    def test_run_timeout_kills_grandchild(self):
+        pid_file = self.tmp / "gc4.pid"
+        with mock.patch.object(app, "PMD3", [sys.executable, "-c", GRANDCHILD_SPAWNER]):
+            rc, _, err = app.run([str(pid_file)], timeout=1.5)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("timed out", err)
+        self.assertTrue(pid_file.exists() and pid_file.read_text().strip(), "孫程序沒來得及啟動")
+        gc_pid = int(pid_file.read_text().strip())
+        self.assertTrue(_wait_pid_gone(gc_pid), f"run() 逾時後孫程序 {gc_pid} 成了孤兒")
+
+    def test_kill_tree_handles_fake_proc(self):
+        fp = FakeProc()
+        self.assertFalse(app._attach_job(fp))
+        app._kill_tree(fp)
+        self.assertIsNotNone(fp.poll())
 
 
 if __name__ == "__main__":
