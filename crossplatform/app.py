@@ -790,8 +790,9 @@ class H(BaseHTTPRequestHandler):
         port = self.server.server_address[1]
         allowed = {f"127.0.0.1:{port}", f"localhost:{port}"}
         origin = self.headers.get("Origin")
-        # 重複的 Host／Origin 只看第一個會被夾帶，一律拒絕
-        single = all(len(self.headers.get_all(k, [])) <= 1 for k in ("Host", "Origin"))
+        # 重複的 Host／Origin／Sec-Fetch-* 只看第一個會被夾帶，一律拒絕
+        single = all(len(self.headers.get_all(k, [])) <= 1
+                     for k in ("Host", "Origin", "Sec-Fetch-Dest", "Sec-Fetch-Site"))
         host_ok = single and (self.headers.get("Host") or "").lower() in allowed
         if origin is None:
             # 瀏覽器的 fetch POST 一定帶 Origin；沒帶的 POST 只接受瀏覽器標明同源的
@@ -799,7 +800,15 @@ class H(BaseHTTPRequestHandler):
         else:
             # 直接比整串：urlparse 遇到 "http://[::1" 這種壞網址會 ValueError，連線直接斷掉、沒有回應
             origin_ok = origin.lower() in {f"http://{h}" for h in allowed}
-        if host_ok and origin_ok:
+        # iframe 導覽和 <img> 這類 GET 不帶 Origin，上面擋不到，改看瀏覽器自己加的 Sec-Fetch-*（網頁改不了；curl 沒有就放行）：
+        # 首頁不能被嵌進別人的網頁（點擊劫持：以為點的是別的東西，其實按到「清除」「開始移動」）；
+        # /api/* 僅允許同源（same-origin）或未帶標頭（curl／本機腳本）
+        embedded = (self.headers.get("Sec-Fetch-Dest") or "").lower() in (
+            "iframe", "frame", "embed", "object", "fencedframe")
+        api_site = self.headers.get("Sec-Fetch-Site")
+        foreign_api = (urllib.parse.urlparse(self.path).path.startswith("/api/")
+                       and api_site not in (None, "same-origin"))
+        if host_ok and origin_ok and not embedded and not foreign_api:
             return True
         self._send(403, {"ok": False, "error": "forbidden"})
         return False
@@ -811,6 +820,9 @@ class H(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", ctype + "; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
+        # 不讓任何網頁嵌入（舊瀏覽器沒有 Sec-Fetch-Dest，靠這兩個擋）
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
         self.end_headers()
         self.wfile.write(data)
 
