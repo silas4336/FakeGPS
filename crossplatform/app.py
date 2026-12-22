@@ -548,6 +548,14 @@ def _fail(step, error, detail=""):
 
 
 _tunnel_lock = threading.Lock()
+_closing = threading.Event()  # shutdown 執行中設起，防 _start_tunnel 在關閉競態中留下孤兒 tunnel（F5）
+_closing_lock = threading.Lock()
+_shutdown_gen = 0
+_shutdown_active = 0
+
+
+def _is_aborted(sgen):
+    return _closing.is_set() or _shutdown_gen != sgen
 
 
 def start_tunnel():
@@ -561,6 +569,10 @@ def start_tunnel():
 
 
 def _start_tunnel():
+    with _closing_lock:
+        if _closing.is_set():
+            return _fail("detect", "程式正在關閉，已取消連線")
+        sgen = _shutdown_gen
     if not (proc_alive(_tunnel["proc"]) and _tunnel["host"]):
         # 舊 tunnel 斷了（拔線、鎖定）：還掛著的模擬程序綁的是舊的 RSD 位址，已經送不到手機，
         # 不收掉的話畫面會一直顯示「模擬中」，下次 stop 也只是收一支早就沒用的程序。
@@ -568,6 +580,8 @@ def _start_tunnel():
         stop_sim()
     _tunnel["step"] = "detect"
     dev = device(fresh=True)
+    if _is_aborted(sgen):
+        return _fail("detect", "程式正在關閉，已取消連線")
     if not dev:
         return _fail("detect", "未偵測到 iPhone（請插上 USB、解鎖、信任；Windows 需安裝 Apple 裝置 app）")
 
@@ -576,20 +590,42 @@ def _start_tunnel():
         _tunnel["step"] = "tunnel"
         outputs, why = [], None
         for cmd in _tunnel_cmds(dev["udid"]):
+            with _closing_lock:
+                if _is_aborted(sgen):
+                    return _fail("tunnel", "程式正在關閉，已取消連線")
             # 自己一個 process group：Windows 按 Ctrl+C 會送給同一個主控台的所有程序，tunnel 會比 shutdown() 先死，
             # 「關閉時恢復真實位置」就送不出去，手機一直停在假位置（12/10 r6 實測）
             proc = subprocess.Popen(pmd3(*cmd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                     encoding="utf-8", errors="replace", env=child_env(),
                                     creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
             _attach_job(proc)
-            _tunnel.update(proc=proc, host=None, mounted=False, tail=collections.deque(maxlen=TUNNEL_TAIL))
+            with _closing_lock:
+                if _is_aborted(sgen):
+                    aborted = True
+                else:
+                    aborted = False
+                    _tunnel.update(proc=proc, host=None, mounted=False, tail=collections.deque(maxlen=TUNNEL_TAIL))
+            if aborted:
+                _kill_tree(proc)
+                _close_pipes(proc)
+                return _fail("tunnel", "程式正在關閉，已取消連線")
             rsd, lines, why = wait_for_rsd(proc, TUNNEL_TIMEOUT, _tunnel["tail"])
             if rsd:
+                with _closing_lock:
+                    if _is_aborted(sgen) or _tunnel["proc"] is not proc:
+                        aborted = True
+                    else:
+                        aborted = False
+                        _tunnel["host"], _tunnel["port"], _tunnel["dev"] = *rsd, dev
+                if aborted:
+                    _kill_tree(proc)
+                    _close_pipes(proc)
+                    return _fail("tunnel", "程式正在關閉，已取消連線")
                 break
             _kill_tree(proc)
             if proc.poll() is None:
                 proc.wait()  # 收掉子程序，不留殭屍
-            if _tunnel["proc"] is not proc:  # 連線中途關程式：shutdown() 收掉的，不能再開下一種，會變成孤兒
+            if _is_aborted(sgen) or _tunnel["proc"] is not proc:  # 連線中途關程式：shutdown() 收掉的，不能再開下一種，會變成孤兒
                 return _fail("tunnel", "程式正在關閉，已取消連線")
             outputs.append("$ pymobiledevice3 " + " ".join(cmd) + "\n" + "\n".join(lines))
         if not rsd:
@@ -600,10 +636,13 @@ def _start_tunnel():
             else:
                 msg = "tunnel 建立失敗（lockdown 與 remote 都試過）：" + hint_for(out, "請展開下方完整輸出查看原因")
             return _fail("tunnel", msg, out)
-        _tunnel["host"], _tunnel["port"], _tunnel["dev"] = *rsd, dev
 
+    if _is_aborted(sgen):
+        return _fail("mount", "程式正在關閉，已取消連線")
     _tunnel["step"], _tunnel["mounted"] = "mount", False
     rc, out, err = run(_device_cmds(_tunnel["host"], _tunnel["port"])["mount"][len(pmd3()):])
+    if _is_aborted(sgen):
+        return _fail("mount", "程式正在關閉，已取消連線")
     if rc != 0:
         detail = (out + err).strip()
         return _fail("mount", "tunnel 已建立，但掛載開發者映像（DDI）失敗：" + hint_for(
@@ -754,11 +793,16 @@ def tunnel_lost():
     return {"code": p.returncode, "detail": detail, "hint": hint_for(detail, "USB 可能鬆了或手機鎖定了，請重新連線")}
 
 
-def shutdown():
+def shutdown(final=False):
     """關伺服器時收掉子程序。原本 Ctrl+C 後 tunnel（佔著 TUN 介面）和模擬程序都還在背景跑，
     下次開程式連線會撞到舊的 tunnel，只能去工作管理員砍。
     設定 restore_on_exit 開著（預設）時，先趁 tunnel 還在清掉模擬位置；不然關程式後手機會一直停在假位置。
     回傳清除結果（沒清就是 None），清除失敗只印出來，照樣把子程序收掉；tunnel 已經斷了就不送清除，直接回報失敗。"""
+    global _shutdown_gen, _shutdown_active
+    with _closing_lock:
+        _shutdown_gen += 1
+        _shutdown_active += 1
+        _closing.set()
     restored = None
     try:
         bump_route_gen()
@@ -775,13 +819,18 @@ def shutdown():
         if restored and not restored["ok"]:
             print("關閉時恢復真實位置失敗：" + restored["error"])
     finally:  # 恢復到一半又按一次 Ctrl+C 也要收掉 tunnel：它收不到 Ctrl+C，不收就一直留在背景
-        p = _tunnel["proc"]
-        # 先清掉紀錄再收：連線中的執行緒看到 proc 換了，就不會接著開下一種 tunnel
-        _tunnel.update(proc=None, host=None, port=None, step=None, mounted=False)
+        with _closing_lock:
+            p = _tunnel["proc"]
+            # 先清掉紀錄再收：連線中的執行緒看到 proc 換了，就不會接著開下一種 tunnel
+            _tunnel.update(proc=None, host=None, port=None, step=None, mounted=False)
         if proc_alive(p):
             _kill_tree(p)
         elif p is not None:
             _release_job(p)
+        with _closing_lock:
+            _shutdown_active -= 1
+            if not final and _shutdown_active == 0:
+                _closing.clear()
     return restored
 
 
@@ -1149,7 +1198,7 @@ def main():
     except KeyboardInterrupt:
         print("關閉中…")
     finally:
-        shutdown()
+        shutdown(final=True)
         srv.server_close()
 
 

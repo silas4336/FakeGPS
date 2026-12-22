@@ -307,5 +307,48 @@ class ClearLockTest(StateTest):
         self.assertTrue(r.get("superseded"))
 
 
+class ShutdownRaceTest(StateTest):
+    def test_shutdown_between_popen_and_tunnel_update_kills_orphan(self):
+        # 重現 F5 競態：Popen 剛建立完子程序、尚未寫進 _tunnel["proc"] 前，shutdown() 執行完畢
+        spawned = []
+        real_popen = app._POPEN_CLS
+
+        def popen_with_shutdown(*a, **kw):
+            p = real_popen(*a, **kw)
+            if "start-tunnel" in a[0]:
+                spawned.append(p)
+                app.shutdown()  # 剛好落在 Popen 與 _tunnel.update 之間
+            return p
+
+        with mock.patch.object(app.subprocess, "Popen", side_effect=popen_with_shutdown):
+            r = app.start_tunnel()
+        self.assertFalse(r["ok"])
+        self.assertIn("關閉", r["error"])
+        self.assertEqual(len(spawned), 1)
+        self.assertIsNotNone(spawned[0].poll(), "Popen 與 update 之間發生 shutdown 時留下了孤兒 tunnel")
+        self.assertIsNone(app._tunnel["proc"])
+
+    def test_start_tunnel_rejected_while_closing_is_set(self):
+        app._closing.set()
+        self.addCleanup(app._closing.clear)
+        with mock.patch.object(app.subprocess, "Popen") as po:
+            r = app.start_tunnel()
+        self.assertFalse(r["ok"])
+        self.assertIn("關閉", r["error"])
+        po.assert_not_called()
+
+    def test_shutdown_during_detect_prevents_tunnel_spawn(self):
+        def detect_then_shutdown():
+            app.shutdown()
+            return [{"udid": "U1", "name": "iPhone", "version": "18"}]
+
+        with mock.patch.object(app, "detect_devices", side_effect=detect_then_shutdown), \
+                mock.patch.object(app.subprocess, "Popen") as po:
+            r = app.start_tunnel()
+        self.assertFalse(r["ok"])
+        self.assertIn("關閉", r["error"])
+        po.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
