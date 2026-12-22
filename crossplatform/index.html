@@ -118,7 +118,9 @@ const api=(p,o)=>fetch(p,o).then(r=>r.json());
 const DOWN='連不到 FakeGPS 程式';  // 程式關掉時 fetch 會丟例外：按鈕類請求一律改回 {ok:false} 讓畫面提示，不留未接住的例外
 const apiOk=(p,o)=>api(p,o).catch(()=>({ok:false,error:DOWN}));
 let wasDown=false,connecting=false;
-function pick(lat,lon,label){picked=[lat,lon];pickedLabel=label||"";$('#lat').value=(+lat).toFixed(6);$('#lon').value=(+lon).toFixed(6);
+// 地圖拖過換日線後，Leaflet 給的經度會超過 ±180：換算回來再送；地圖上的標記留在使用者點的那一份世界地圖
+const wrapLon=x=>x>=-180&&x<=180?x:((x+180)%360+360)%360-180;
+function pick(lat,lon,label){picked=[lat,wrapLon(lon)];pickedLabel=label||"";$('#lat').value=(+lat).toFixed(6);$('#lon').value=(+picked[1]).toFixed(6);
   if(!marker){marker=L.marker([lat,lon],{draggable:true}).addTo(map);marker.on('dragend',e=>{const p=e.target.getLatLng();pick(p.lat,p.lng,'拖曳');});}
   else marker.setLatLng([lat,lon]); $('#s-end').textContent=label||'選取點'; map.panTo([lat,lon]);}
 
@@ -163,24 +165,49 @@ $('#b-conn').onclick=async()=>{if(connecting)return;connecting=true;$('#b-conn')
   if(r.ok){showStep(null);toast('tunnel 已建立');}
   else{showStep(r.step,true);$('#err-msg').textContent=r.error||'失敗';$('#err-detail').textContent=r.detail||'（無輸出）';$('#err').hidden=false;toast('連線失敗',false);}
   refresh();};
-async function doSearch(){const q=$('#q').value.trim();if(q.length<2){$('#results').innerHTML='';return;}const my=++lastReq;const r=await apiOk('/api/search?q='+encodeURIComponent(q));if(my!==lastReq)return;if(r.ok===false){toast('搜尋失敗：'+r.error,false);return;}
+async function doSearch(){const q=$('#q').value.trim();const my=++lastReq,c=parsePair(q);if(q.length<2){$('#results').innerHTML='';return;}  // 貼座標或地圖網址：直接列出來，不拿去查地名
+  const r=c&&inRange(c)?{results:[{name:c[0].toFixed(6)+', '+c[1].toFixed(6),lat:c[0],lon:c[1]}]}:await apiOk('/api/search?q='+encodeURIComponent(q));if(my!==lastReq)return;if(r.ok===false){toast('搜尋失敗：'+r.error,false);return;}
   $('#results').innerHTML='';(r.results||[]).forEach(it=>{const e=document.createElement('div');e.className='res';const n=document.createElement('div');n.textContent=it.name;e.append(n);
     if(it.label&&it.label!==it.name){const sm=document.createElement('small');sm.textContent=it.label;e.append(sm);}e.onclick=()=>pick(it.lat,it.lon,it.name);$('#results').appendChild(e);});}
 $('#q').addEventListener('input',()=>{clearTimeout(tmr);tmr=setTimeout(doSearch,350);});
-function cur(){const a=parseFloat($('#lat').value),b=parseFloat($('#lon').value);if(isNaN(a)||isNaN(b))return null;if(a<-90||a>90||b<-180||b>180)return 'range';return[a,b];}
-$('#b-set').onclick=async()=>{const p=cur();if(!p){toast('請先選地點或輸入座標',false);return;}if(p==='range'){toast('座標超出範圍',false);return;}newOp();
+// 座標輸入：小數、全形、度分秒（25°02'01.7"N、北緯25度2分）、整串「緯度, 經度」、Google Maps 網址。
+// 看不懂就回 null，不能只讀前半段：parseFloat 會把「25°02'」讀成 25、「121.5W」讀成東經，位置默默送錯
+const normCoord=s=>String(s).replace(/[º˚]/g,'°').replace(/[″“”]/g,'"').normalize('NFKC').replace(/[′‘’]/g,"'").replace(/''/g,'"').replace(/[−–]/g,'-')
+  .replace(/度/g,'°').replace(/分/g,"'").replace(/秒/g,'"').replace(/北緯/g,'N').replace(/南緯/g,'S').replace(/東經/g,'E').replace(/西經/g,'W').replace(/、/g,',').replace(/[()]/g,'').trim().toUpperCase();
+function parseAngle(s,axis){const m=/^([NSEW]?)\s*([+-]?)(\d+(?:\.\d*)?|\.\d+)\s*(?:°\s*(?:(\d+(?:\.\d*)?)\s*'\s*(?:(\d+(?:\.\d*)?)\s*"\s*)?)?)?([NSEW]?)$/.exec(s);if(!m)return null;
+  const h=m[1]||m[6];if((m[1]&&m[6])||(h&&(m[2]||!axis.includes(h)))||+m[4]>=60||+m[5]>=60)return null;
+  return (m[2]==='-'||h==='S'||h==='W'?-1:1)*(+m[3]+(+m[4]||0)/60+(+m[5]||0)/3600);}
+function parsePair(raw){let s=String(raw).trim();
+  if(/^https?:/i.test(s)){try{s=decodeURIComponent(s);}catch(e){}const n='([+-]?\\d+(?:\\.\\d+)?)';
+    const res=[`[?&](?:q|query|ll|destination|daddr)=(?:loc:)?${n},[\\s+]*${n}`];
+    if(!/\/maps\/dir\//.test(s))res.unshift(`!3d${n}!4d${n}`),res.push(`/(?:search|place)/${n},[\\s+]*${n}`,`@${n},${n}`);  // 導航網址有好幾個點，@ 是畫面中心，不能猜
+    for(const x of res){const m=new RegExp(x).exec(s);if(m)return[+m[1],+m[2]];}return null;}
+  s=normCoord(s);const two=(a,b)=>{let la=parseAngle(a,'NS'),lo=parseAngle(b,'EW');if(la===null||lo===null){la=parseAngle(b,'NS');lo=parseAngle(a,'EW');}return la===null||lo===null?null:[la,lo];};
+  const c=s.split(/\s*[,;]\s*/);if(c.length>1)return c.length===2?two(c[0],c[1]):null;
+  for(const m of s.matchAll(/\s+/g)){const r=two(s.slice(0,m.index),s.slice(m.index+m[0].length));if(r)return r;}return null;}
+const inRange=p=>Math.abs(p[0])<=90&&Math.abs(p[1])<=180;
+const isPicked=(a,b)=>picked&&a===(+picked[0]).toFixed(6)&&b===(+picked[1]).toFixed(6);
+function cur(){const a=String($('#lat').value),b=String($('#lon').value);if(isPicked(a,b))return picked.slice();
+  const pa=parsePair(a),pb=parsePair(b);if(pa&&pb)return null;  // 兩欄都像一整串（例如小數點打成逗號）：不猜
+  const la=parseAngle(normCoord(a),'NS'),lo=parseAngle(normCoord(b),'EW'),p=pa||pb||(la===null||lo===null?null:[la,lo]);
+  return p&&!inRange(p)?'range':p;}
+// 按鈕要用的座標：手動輸入的先變成選取點（名稱清掉），不然最近使用會記成上一個地點的名字、搖桿和路線從上一個地點算。不能用就提示並回 null
+function typed(empty){const a=String($('#lat').value).trim(),b=String($('#lon').value).trim(),p=cur();
+  if(Array.isArray(p)){if(!isPicked(a,b))pick(p[0],p[1],'');return p;}
+  toast(p==='range'?'座標超出範圍':a||b?'看不懂這個座標，請用「緯度, 經度」（例如 25.0338, 121.5645）':empty,false);return null;}
+$('#b-set').onclick=async()=>{const p=typed('請先選地點或輸入座標');if(!p)return;newOp();
   const r=await apiOk('/api/set',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({lat:p[0],lon:p[1],label:pickedLabel||(p[0]+','+p[1])})});if(r.ok)endRun('已改為固定位置');toast(r.ok?'已送出位置（請在手機地圖確認）':('失敗：'+(r.error||'')),r.ok);refresh();loadBM();};
 function loadSettings(){api('/api/settings').then(s=>{if(s&&typeof s.restore_on_exit==='boolean')$('#restore-exit').checked=s.restore_on_exit;}).catch(()=>{wasDown=true;});}  // 讀不到：等 refresh 偵測恢復後重讀
 loadSettings();
 $('#restore-exit').onchange=async e=>{const v=e.target.checked,r=await apiOk('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({restore_on_exit:v})});if(!r.ok){e.target.checked=!v;}toast(r.ok?(v?'關閉程式時會恢復真實位置':'關閉程式後保留模擬位置'):(r.error||'設定失敗'),r.ok);};
 $('#b-clear').onclick=async()=>{newOp();simOn=false;const r=await api('/api/clear',{method:'POST'}).catch(()=>({ok:false,error:'連不到 FakeGPS 程式'}));toast(r.ok?'已清除，恢復真實 GPS':(r.error||'清除失敗'),r.ok);refresh();};
-$('#b-star').onclick=async()=>{const p=cur();if(!p||p==='range'){toast('請先選一個地點',false);return;}const name=prompt('書籤名稱：',pickedLabel||'');if(!name)return;
+$('#b-star').onclick=async()=>{const p=typed('請先選一個地點');if(!p)return;const name=prompt('書籤名稱：',pickedLabel||'');if(!name)return;
   const r=await apiOk('/api/bookmarks/add',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,lat:p[0],lon:p[1]})});toast(r.ok?('已加書籤：'+name):('書籤沒存成：'+(r.error||'')),r.ok);loadBM();};
 document.querySelectorAll('#speed button').forEach(b=>b.onclick=()=>{speed=b.dataset.m;document.querySelectorAll('#speed button').forEach(x=>x.classList.toggle('sel',x===b));});
-$('#b-start').onclick=()=>{if(!picked){toast('先在地圖選一個點',false);return;}routeStart=picked.slice();if(startMarker)startMarker.setLatLng(routeStart);else startMarker=L.marker(routeStart,{opacity:.7}).addTo(map);$('#s-start').textContent=pickedLabel||'選取點';toast('起點已設');};
+$('#b-start').onclick=()=>{if(!typed('先在地圖選一個點'))return;routeStart=picked.slice();if(startMarker)startMarker.setLatLng(routeStart);else startMarker=L.marker(routeStart,{opacity:.7}).addTo(map);$('#s-start').textContent=pickedLabel||'選取點';toast('起點已設');};
 const fmtDur=t=>t<60?t+' 秒':t<3600?Math.round(t/60)+' 分':(t/3600).toFixed(1)+' 小時';
 function endRun(msg){if(!run)return;clearInterval(run.tick);run=null;$('#b-stop').hidden=true;$('#route-meta').textContent+=' · '+msg;$('#route-bar').style.width='100%';}
-$('#b-go').onclick=async()=>{if(!picked){toast('請先選一個終點',false);return;}const s=routeStart,my=newOp();
+$('#b-go').onclick=async()=>{if(!typed('請先選一個終點'))return;const s=routeStart,my=newOp();
   const r=await api('/api/route',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({slat:s?s[0]:null,slon:s?s[1]:null,elat:picked[0],elon:picked[1],mode:speed})}).catch(()=>({ok:false,error:'連不到 FakeGPS 程式'}));
   if(my!==routeReq)return;  // 查路線期間又按了開始／停止／清除／設定：較舊的回應不能蓋掉畫面（伺服器也不會送出）
   if(!r.ok){toast('失敗：'+(r.error||''),false);return;}
@@ -209,7 +236,7 @@ async function sendNudge(p){if(nudgeBusy){nudgeNext=p;return;}nudgeBusy=true;
 function nudge(dy,dx){if(!picked){toast('先選一個點',false);return;}if(!dy&&!dx){map.setView(picked,17);return;}
   const stepM=Math.min(50,Math.max(1,+$('#nudge-m').value||4)),d=stepM/111000;
   const lat=Math.max(-90,Math.min(90,picked[0]+dy*d)),cosLat=Math.max(Math.cos(lat*Math.PI/180),1e-4);
-  let lon=picked[1]+dx*d/cosLat;if(lon>180||lon<-180)lon=((lon+180)%360+360)%360-180;
+  const lon=wrapLon(picked[1]+dx*d/cosLat);
   pick(lat,lon,pickedLabel);if(simOn&&!run)sendNudge([lat,lon]);}  // 同 Swift 版：模擬中才送到手機；路線播放中不打斷
 document.querySelectorAll('#pad button').forEach(b=>b.onclick=()=>{const [dy,dx]=b.dataset.d.split(',').map(Number);nudge(dy,dx);});
 const KEYS={ArrowUp:[1,0],ArrowDown:[-1,0],ArrowLeft:[0,-1],ArrowRight:[0,1]};

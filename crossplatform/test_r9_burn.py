@@ -95,5 +95,80 @@ class ClickRaceTest(PageCase):
         self.assertTrue(r["running"])
 
 
+class CoordInputTest(PageCase):
+    """座標欄原本用 parseFloat：「25°02'」變成 25、「121.5W」丟掉西經，位置默默送錯"""
+
+    GOOD = [
+        ("25.0338", "121.5645", 25.0338, 121.5645),
+        ("２５．０３３８", "１２１．５６４５", 25.0338, 121.5645),
+        ("−33.8568", "151.2153", -33.8568, 151.2153),
+        ("25°02'01.7\"N", "121°33'52.2\"E", 25.033806, 121.5645),
+        ("25°02′01.7″N", "121°33′52.2″W", 25.033806, -121.5645),
+        ("25度2分1.7秒", "東經121度33分52.2秒", 25.033806, 121.5645),
+        ("33.8568 S", "W 70.5", -33.8568, -70.5),
+        ("25.0338, 121.5645", "", 25.0338, 121.5645),
+        ("25.0338, 121.5645", "139.7", 25.0338, 121.5645),  # 整串貼進緯度欄，經度欄還留著上一個地點
+        ("", "(25.0338，121.5645)", 25.0338, 121.5645),
+        ("25°02'01.7\"N 121°33'52.2\"E", "", 25.033806, 121.5645),
+        ("121.5645E, 25.0338N", "", 25.0338, 121.5645),
+        ("https://www.google.com/maps/place/X/@25.0300,121.5000,17z/data=!3m1!4b1!4m6!3m5!1s0x1:0x2!8m2!3d25.0338!4d121.5645!16z", "", 25.0338, 121.5645),
+        ("https://www.google.com/maps/@25.0338,121.5645,15z?entry=ttu", "", 25.0338, 121.5645),
+        ("https://www.google.com/maps/search/?api=1&query=25.0338%2C121.5645", "", 25.0338, 121.5645),
+        ("https://maps.google.com/?q=-33.8568,+151.2153", "", -33.8568, 151.2153),
+    ]
+    BAD = [("25.0338abc", "121.5"), ("25°70'", "121.5"), ("25.03E", "121.5"), ("-25.03N", "121.5"), ("", ""), ("25.0338", ""),
+           ("1,2,3", "4"), ("https://maps.app.goo.gl/AbCd123", "121.5"), ("91", "0"), ("0", "180.1"), ("NaN", "Infinity")]
+
+    def send(self, cases):
+        return self.page("""
+  document.querySelector('#lat');document.querySelector('#lon');
+  for(const [a,b] of %s){sent.length=0;els['#lat'].value=a;els['#lon'].value=b;await els['#b-set'].onclick();await tick();
+    const s=sent.find(x=>x.p==='/api/set');(out.r??=[]).push(s?[s.body.lat,s.body.lon]:null);}""" % json.dumps(cases))["r"]
+
+    def test_accepted_formats(self):
+        for (a, b, lat, lon), got in zip(self.GOOD, self.send([c[:2] for c in self.GOOD])):
+            with self.subTest(lat=a, lon=b):
+                self.assertIsNotNone(got)
+                self.assertAlmostEqual(got[0], lat, places=5)
+                self.assertAlmostEqual(got[1], lon, places=5)
+
+    def test_unreadable_input_is_never_half_parsed(self):
+        for c, got in zip(self.BAD, self.send(self.BAD)):
+            with self.subTest(c):
+                self.assertIsNone(got)
+
+    def test_search_box_accepts_coordinates_without_asking_the_service(self):
+        r = self.page("""
+  const urls=[];reply=p=>{urls.push(p);};els['#q'].value='https://www.google.com/maps/@25.0338,121.5645,15z';made.length=0;
+  await pg.doSearch();made[0].onclick();out.p=pg.getPicked();out.urls=urls;""")
+        self.assertEqual(r, {"p": [25.0338, 121.5645], "urls": []})
+
+    def test_typed_coordinates_become_the_selected_point(self):
+        """選了 A 再手動輸入 B：最近使用不能把 B 記成 A 的名字，搖桿和路線也要從 B 算"""
+        r = self.page("""
+  pg.pick(25.0338,121.5645,'台北101');await pg.refresh();
+  els['#lat'].value='35.6586';els['#lon'].value='139.7454';await els['#b-set'].onclick();await tick();
+  out.label=sent[0].body.label;sent.length=0;pg.nudge(1,0);await tick();out.nudge=sent[0].body.lat;
+  els['#lat'].value='40';els['#lon'].value='-74';sent.length=0;reply=p=>p==='/api/route'?route:undefined;
+  await els['#b-go'].onclick();out.end=[sent[0].body.elat,sent[0].body.elon];
+  els['#lat'].value='41x';sent.length=0;await els['#b-go'].onclick();out.badGo=sent.length;""")
+        self.assertNotIn("台北101", r["label"])
+        self.assertAlmostEqual(r["nudge"], 35.6586, places=3)
+        self.assertEqual(r["end"], [40, -74])
+        self.assertEqual(r["badGo"], 0)
+
+    def test_picked_point_keeps_its_name_and_precision(self):
+        r = self.page("""
+  pg.pick(25.03381234567,121.56451234567,'台北101');await els['#b-set'].onclick();out.b=sent[0].body;""")
+        self.assertEqual(r["b"], {"lat": 25.03381234567, "lon": 121.56451234567, "label": "台北101"})
+
+    def test_map_panned_past_the_date_line(self):
+        """地圖往東拖過換日線，Leaflet 給的經度會超過 180：原本顯示座標超出範圍"""
+        r = self.page("""
+  pg.pick(-17.7,190.5,'地圖選點');await els['#b-set'].onclick();out.b=[sent[0].body.lat,sent[0].body.lon];
+  pg.pick(-17.7,-541,'x');out.c=pg.getPicked()[1];pg.pick(0,180,'y');out.d=pg.getPicked()[1];""")
+        self.assertEqual(r, {"b": [-17.7, -169.5], "c": 179, "d": 180})
+
+
 if __name__ == "__main__":
     unittest.main()
