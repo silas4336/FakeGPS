@@ -464,5 +464,64 @@ const run=new Function('document','L','fetch','setInterval','setTimeout','clearT
         self.assertEqual((rsd, lines, why), (None, [], "exited"))
 
 
+class RouteGpxOrderTest(StateTest):
+    def test_play_route_stops_old_sim_before_writing_gpx(self):
+        app._tunnel.update(proc=FakeProc(), host="fd00::1", port="51234", mounted=True)
+        old_proc = FakeProc()
+        app._sim.update(proc=old_proc, err=None, started=time.monotonic(), duration=10, path=[(25.0, 121.5)])
+        events = []
+        real_stop = app.stop_sim
+        real_write = app._write_text_atomic
+
+        def spy_stop():
+            events.append("stop")
+            return real_stop()
+
+        def spy_write(path, text):
+            events.append(("write", old_proc.poll() is not None))
+            return real_write(path, text)
+
+        with mock.patch.object(app, "stop_sim", side_effect=spy_stop), \
+                mock.patch.object(app, "_write_text_atomic", side_effect=spy_write), \
+                mock.patch.object(app, "_spawn_sim", side_effect=lambda cmd: (events.append("spawn"), app._sim.update(proc=FakeProc()))):
+            r = app.play_route([(25.0, 121.5), (25.001, 121.5)], 1.4)
+        self.assertTrue(r["ok"])
+        self.assertEqual(events, ["stop", ("write", True), "spawn"])
+        self.assertEqual(list(app.ROUTE_GPX.parent.glob("*.tmp")), [])
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows 檔案佔用下先停舊 play 再寫 GPX")
+    def test_play_route_overwrites_gpx_held_open_by_old_sim_process(self):
+        app._tunnel.update(proc=FakeProc(), host="fd00::1", port="51234", mounted=True)
+        app.ROUTE_GPX.write_text("old", encoding="utf-8")
+        # 啟動真實子程序開著 route.gpx（Windows 上未結束前 os.replace 會 PermissionError）
+        ready = self.tmp / "held.ready"
+        holder = subprocess.Popen(
+            [sys.executable, "-c",
+             f"import time; f = open({str(app.ROUTE_GPX)!r}, 'rb'); "
+             f"open({str(ready)!r}, 'w').write('1'); time.sleep(60)"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        self.addCleanup(app._kill_tree, holder)
+        app._attach_job(holder)
+        deadline = time.monotonic() + 10
+        while not ready.exists():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.05)
+        app._sim.update(proc=holder, err=None, started=time.monotonic(), duration=10, path=[(25.0, 121.5)])
+        with mock.patch.object(app, "_spawn_sim", side_effect=lambda cmd: app._sim.update(proc=FakeProc())):
+            r = app.play_route([(25.0, 121.5), (25.001, 121.5)], 1.4)
+        self.assertTrue(r["ok"])
+        self.assertIsNotNone(holder.poll())
+        self.assertIn("<gpx", app.ROUTE_GPX.read_text(encoding="utf-8"))
+
+    def test_empty_route_does_not_stop_existing_sim(self):
+        app._tunnel.update(proc=FakeProc(), host="fd00::1", port="51234", mounted=True)
+        old_proc = FakeProc()
+        app._sim.update(proc=old_proc, err=None, started=time.monotonic(), duration=10, path=[(25.0, 121.5)])
+        with self.assertRaises(ValueError):
+            app.play_route([], 1.4)
+        self.assertIsNone(old_proc.poll())
+
+
 if __name__ == "__main__":
     unittest.main()

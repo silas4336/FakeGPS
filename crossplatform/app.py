@@ -735,8 +735,10 @@ def _play_route(coords, mps):
     if not tunnel_ready():
         return {"ok": False, "error": "請先連線手機"}
     pts, total, truncated = gpx_points(coords, mps)
-    ROUTE_GPX.write_text(make_gpx(coords, mps, pts=pts), encoding="utf-8")
+    gpx = make_gpx(coords, mps, pts=pts)
+    # 先停掉舊 play 程序再原子寫入 route.gpx：Windows 上舊程序還開著檔時寫入可能被拒（F8）
     stop_sim()
+    _write_text_atomic(ROUTE_GPX, gpx)
     _spawn_sim(_device_cmds(_tunnel["host"], _tunnel["port"], gpx=ROUTE_GPX)["play"])
     # monotonic：系統校時（NTP、手動改時間）往回跳時，原本 time.time() 相減會變負數，
     # 中途停下取 path[負數] 會跳到終點附近，status 的已走秒數也會是負的（12/10 r5）
@@ -961,23 +963,28 @@ def jload(path, strict=False):
 JSAVE_RETRIES = 20  # × 0.05 秒 ≈ 1 秒
 
 
-def jsave(path, data):
-    """先寫暫存檔再換掉：寫到一半當掉的話，jload 讀到壞檔會當成空清單，下一次存書籤就把全部書籤蓋掉"""
+def _write_text_atomic(path, text):
+    """先寫暫存檔再原子替換（含 Windows PermissionError 重試），避免寫一半當掉或舊程序未釋放檔鎖。"""
     path = Path(path)
     tmp = path.with_name(f"{path.name}.{os.getpid()}-{threading.get_ident()}.tmp")
     try:
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.write_text(text, encoding="utf-8")
         for n in range(JSAVE_RETRIES):
             try:
                 os.replace(tmp, path)
                 break
-            except PermissionError:  # Windows：別的程序（網頁 GET、防毒、記事本）正開著原檔讀，replace 會被拒；等一下再試
+            except PermissionError:  # Windows：別的程序（網頁 GET、防毒、記事本、剛結束的 play）正開著原檔讀；等一下再試
                 if n == JSAVE_RETRIES - 1:
                     raise
                 time.sleep(0.05)
     except BaseException:
         tmp.unlink(missing_ok=True)  # 原檔沒動；寫一半的暫存檔不留
         raise
+
+
+def jsave(path, data):
+    """先寫暫存檔再換掉：寫到一半當掉的話，jload 讀到壞檔會當成空清單，下一次存書籤就把全部書籤蓋掉"""
+    _write_text_atomic(path, json.dumps(data, ensure_ascii=False, indent=2))
 
 
 def _settings_file(strict=False):
