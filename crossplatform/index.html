@@ -249,7 +249,8 @@ $('#b-go').onclick=async()=>{if(!typed('請先選一個終點'))return;const s=r
   if(!r.ok){toast('失敗：'+(r.error||''),false);return;}
   startRun(r.duration_s,0,r.path,(r.distance_m/1000).toFixed(2)+' km · 預估 '+fmtDur(r.duration_s)+(r.fallback==='straight'?' · ⚠️ 路線服務無法連線，改走直線':'')+(r.truncated?' · ⚠️ 路線過長，只模擬前 '+fmtDur(r.duration_s):''));
   toast(r.fallback==='straight'?'⚠️ 路線服務失敗，已改走直線（'+speed+'）':'已送出路線（'+speed+'）');refresh();};
-$('#b-stop').onclick=async()=>{newOp();const r=await apiOk('/api/stop',{method:'POST'});if(r.ok)endRun('已停止');toast(r.ok?'已停止移動':('沒有停下來：'+(r.error||'')),r.ok);refresh();};
+$('#b-stop').onclick=async()=>{newOp();const r=await apiOk('/api/stop',{method:'POST'});if(r.ok){endRun('已停止');simOn=false;seen=asked+1;}  // 跟清除一樣：停止之前問的狀態不採用
+  toast(r.ok?'已停止移動':('沒有停下來：'+(r.error||'')),r.ok);refresh();};
 
 map=L.map('map').setView([25.0338,121.5645],12);
 const osm=L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'© OpenStreetMap'}).addTo(map);

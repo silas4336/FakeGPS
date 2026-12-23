@@ -699,5 +699,17 @@ class OtherTabRouteTest(PageCase):
         self.assertNotIn("已抵達終點", r["meta"])
 
 
+class StopThenArrowTest(PageCase):
+    def test_arrow_key_right_after_stop_does_not_jump_to_the_destination(self):
+        """停止路線後、狀態更新前按方向鍵：選取點是終點，手機會從路上直接跳到終點旁邊"""
+        r = self.page("""
+  pg.pick(25.1,121.6,'終點');reply=p=>p==='/api/route'?route:p==='/api/status'?{...ST,route_duration:1000,route_elapsed:0}:undefined;
+  await els['#b-go'].onclick();await tick();sent.length=0;
+  reply=p=>p==='/api/status'?'wait':undefined;const old=pg.refresh();await tick();
+  els['#b-stop'].onclick();await tick();pend[0].res({...ST,route_duration:1000,route_elapsed:5});await old;
+  pg.nudge(1,0);await tick();out.sent=sent.map(x=>x.p);""")
+        self.assertEqual(r["sent"], ["/api/stop"])
+
+
 if __name__ == "__main__":
     unittest.main()
