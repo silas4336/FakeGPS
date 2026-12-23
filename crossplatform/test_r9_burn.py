@@ -733,5 +733,25 @@ class SearchFailTest(PageCase):
         self.assertEqual(r["left"], "")
 
 
+class StaleConnectResultTest(PageCase):
+    def test_steps_and_error_follow_the_real_connection(self):
+        """拔線後「①②③」還是綠的；連線途中重新整理再按一次會說「正在連線中」，等那次連上了紅框還在"""
+        r = self.page("""
+  let up=true;reply=p=>p==='/api/status'?{...ST,tunnel_up:up,simulating:false}:undefined;
+  await els['#b-conn'].onclick();await tick();out.ok=els['#steps'].hidden;
+  up=false;await pg.refresh();out.lost=els['#steps'].hidden;
+  reply=p=>p==='/api/start'?{ok:false,step:'tunnel',error:'正在連線中'}:p==='/api/status'?{...ST,tunnel_up:up,simulating:false}:undefined;
+  await els['#b-conn'].onclick();await tick();await pg.refresh();out.err=[els['#steps'].hidden,els['#err'].hidden];
+  up=true;await pg.refresh();out.up=[els['#steps'].hidden,els['#err'].hidden];""")
+        self.assertEqual(r, {"ok": False, "lost": True, "err": [False, False], "up": [True, True]})
+
+    def test_status_asked_before_the_connection_finished_is_ignored(self):
+        r = self.page("""
+  let first=true;reply=p=>p==='/api/status'?(first?(first=false,'wait'):{...ST,simulating:false}):undefined;
+  const old=pg.refresh();await tick();await els['#b-conn'].onclick();
+  pend[0].res({...ST,tunnel_up:false,simulating:false});await old;await tick();out.r=[els['#steps'].hidden,els['#t-tun'].textContent];""")
+        self.assertEqual(r["r"], [False, "已連線"])
+
+
 if __name__ == "__main__":
     unittest.main()
