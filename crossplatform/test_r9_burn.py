@@ -294,5 +294,54 @@ class ClampAndWindowTest(PageCase):
         self.assertEqual(seen, [("curl", flag), ("taskkill", flag)])
 
 
+class RerouteWhileMovingTest(StateTest):
+    """路線走到一半改去別處：查新路線要幾秒（最久 30 秒），這段時間手機還在走舊路線。
+    新路線原本從「按下去那時」的位置出發，手機會瞬間往回跳"""
+    OLD = [(25.0 + k * 0.000125, 121.5) for k in range(200)]  # 開車，每秒約 13.9 公尺
+
+    def reroute(self, make, waited=10, **body):
+        app._tunnel.update(proc=FakeProc(), host="h", port="1", mounted=True)
+        app._sim.update(proc=FakeProc(), err=None, started=time.monotonic() - 50.2, duration=199, path=self.OLD)
+
+        def slow(start, end, mode):  # 查路線的期間又走了 waited 秒
+            app._sim["started"] -= waited
+            return make(start, end)
+
+        with mock.patch.object(app, "route_coords", slow), \
+                mock.patch.object(app, "_spawn_sim", lambda cmd: app._sim.update(proc=FakeProc())):
+            r = self.post("/api/route", {"elat": 25.05, "elon": 121.5, "mode": "drive", **body})
+        self.assertTrue(r["ok"], r)
+        return r["path"]
+
+    def assertSmooth(self, path):
+        jumps = [abs(a[0] - b[0]) + abs(a[1] - b[1]) for a, b in zip(path, path[1:])]
+        self.assertLess(max(jumps), 0.0002)
+
+    def test_starts_from_where_the_phone_is_when_the_query_returns(self):
+        for name, make in (("straight", lambda s, e: app._RouteList([s, e], fallback="straight")),
+                           ("road", lambda s, e: [(s[0] + k * 0.0005, 121.5) for k in range(80)] + [e])):
+            with self.subTest(name):
+                path = self.reroute(make)
+                self.assertEqual(path[0], self.OLD[60])
+                self.assertEqual(path[-1], (25.05, 121.5))
+                self.assertSmooth(path)
+                self.assertGreater(path[5][0], path[0][0])  # 同方向：直接往前走，不先折回去
+
+    def test_opposite_direction_walks_back_instead_of_jumping(self):
+        path = self.reroute(lambda s, e: [s, (s[0] - 0.001, 121.5), (s[0] - 0.002, 121.5), (s[0] - 0.003, 121.5)])
+        self.assertEqual(path[0], self.OLD[60])
+        self.assertSmooth(path)
+
+    def test_loop_route_is_not_cut_short(self):
+        """新路線後段又經過現在的位置：不能從那裡接上，會漏掉前面整圈"""
+        def loop(s, e):
+            return [s, (s[0], 121.51), (s[0] + 0.00125, 121.51), (s[0] + 0.00125, 121.5), e]
+        self.assertGreater(max(p[1] for p in self.reroute(loop)), 121.509)
+
+    def test_chosen_start_point_is_kept(self):
+        path = self.reroute(lambda s, e: [s, e], slat=25.04, slon=121.5)
+        self.assertEqual(path[0], (25.04, 121.5))
+
+
 if __name__ == "__main__":
     unittest.main()

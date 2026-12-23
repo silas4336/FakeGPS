@@ -27,6 +27,7 @@ import urllib.parse
 import weakref
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from math import asin, cos, radians, sin, sqrt
 from pathlib import Path
 
 # ── frozen-exe 自我分派 ──
@@ -410,6 +411,32 @@ def _valid_lonlat(c):
             and _num(c[0], 180) and _num(c[1], 90))
 
 
+def _dist(a, b):
+    """兩點 (lat, lon) 的距離，公尺"""
+    la1, lo1, la2, lo2 = map(radians, [a[0], a[1], b[0], b[1]])
+    h = sin((la2-la1)/2)**2 + cos(la1)*cos(la2)*sin((lo2-lo1)/2)**2
+    # 接近對蹠點時浮點誤差會讓 h 略大於 1（實測 1.0000000000000002）；再大一點 asin 就 math domain error，夾在 [0, 1]（12/10 r3）
+    return 2 * 6371000 * asin(min(1.0, sqrt(max(0.0, h))))
+
+
+def _join_route(coords, start, now):
+    """查路線的期間手機又從 start 走到 now：讓新路線從 now 接上，不要瞬間跳回 start。
+    只在新路線開頭（離起點不超過已走距離的 2 倍）找最近的點接：後段可能又繞回附近，從那裡接會漏掉整圈"""
+    if len(coords) <= 2:
+        return [now, coords[-1]]
+    limit, gone, best = 2 * _dist(start, now), 0.0, 0
+    for i in range(1, len(coords) - 1):
+        gone += _dist(coords[i-1], coords[i])
+        if gone > limit:
+            break
+        if _dist(coords[i], now) < _dist(coords[best], now):
+            best = i
+    # 最近的點在身後（下一段是往前走的）就直接去下一個點，不折回去
+    if _dist(now, coords[best+1]) < _dist(coords[best], coords[best+1]):
+        best += 1
+    return [now, *coords[best:]]
+
+
 MAX_GPX_POINTS = 5000
 
 
@@ -420,15 +447,9 @@ def gpx_points(route, mps, interval=1.0):
     if not _num(mps, 1e6) or mps < 0 or not _num(interval, 1e6) or interval <= 0:
         raise ValueError("速度或間隔不合法")
     from bisect import bisect_left
-    from math import radians, sin, cos, asin, sqrt
-    def dist(a, b):
-        la1, lo1, la2, lo2 = map(radians, [a[0], a[1], b[0], b[1]])
-        h = sin((la2-la1)/2)**2 + cos(la1)*cos(la2)*sin((lo2-lo1)/2)**2
-        # 接近對蹠點時浮點誤差會讓 h 略大於 1（實測 1.0000000000000002）；再大一點 asin 就 math domain error，夾在 [0, 1]（12/10 r3）
-        return 2 * 6371000 * asin(min(1.0, sqrt(max(0.0, h))))
     cum = [0.0]
     for i in range(1, len(route)):
-        cum.append(cum[-1] + dist(route[i-1], route[i]))
+        cum.append(cum[-1] + _dist(route[i-1], route[i]))
     total = cum[-1] if cum else 0
     step = max(mps * interval, 0.5)
 
@@ -737,12 +758,16 @@ def bump_route_gen():
         return _route["gen"]
 
 
-def play_route(coords, mps, gen=None):
-    """gen：開始查路線時的 _route["gen"]；查完已經變了就不送"""
+def play_route(coords, mps, gen=None, start=None):
+    """gen：開始查路線時的 _route["gen"]；查完已經變了就不送。
+    start：起點是「現在的位置」時傳入查路線前的位置；舊路線還在走，查完時手機已經不在那裡了"""
     with _sim_lock:
         if gen is not None and gen != _route["gen"]:
             return {"ok": False, "superseded": True,
                     "error": "查路線期間有新的操作（停止、清除、設定位置或另一條路線），這條路線沒有送出"}
+        now = current_pos() if start else None
+        if now and now[0] is not None and now != start:
+            coords = _join_route(coords, start, now)
         return _play_route(coords, mps)
 
 
@@ -1239,7 +1264,8 @@ class H(BaseHTTPRequestHandler):
                 # 每條新路線自己拿一個號碼：連按兩次「開始移動」時，先送出但比較晚查完的舊路線
                 # 原本會蓋掉新路線（手機走舊路線、畫面卻畫新路線）（12/10 r7）
                 gen = bump_route_gen()
-                start = coord(b, "slat", "slon") if b.get("slat") is not None else current_pos()
+                chosen = b.get("slat") is not None
+                start = coord(b, "slat", "slon") if chosen else current_pos()
                 if start[0] is None:
                     return self._send(200, {"ok": False, "error": "沒有起點：先設定一次位置，或用「設為起點」"})
                 mode = b.get("mode", "walk")
@@ -1248,7 +1274,7 @@ class H(BaseHTTPRequestHandler):
                 coords = route_coords(start, coord(b, "elat", "elon"), mode)
                 fallback = getattr(coords, "fallback", None)
                 mps = {"walk": 1.4, "bike": 5.5, "drive": 13.9}[mode]
-                res = play_route(coords, mps, gen)
+                res = play_route(coords, mps, gen, start=None if chosen else start)
                 if res.get("ok") and fallback:
                     res = {**res, "fallback": fallback}
                 return self._send(200, res)
