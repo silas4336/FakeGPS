@@ -72,6 +72,7 @@
       <div class="err" id="err" hidden><div id="err-msg"></div><details><summary>完整輸出</summary><pre id="err-detail"></pre></details></div>
     </div>
 
+    <div class="err" id="bm-warn" hidden></div>
     <div class="sec" id="bm-sec" style="display:none">
       <div class="lbl">⭐ 常用地點</div><div class="chips" id="bm"></div>
     </div>
@@ -152,7 +153,9 @@ async function refresh(){const run0=run;let s;try{s=await api('/api/status');}ca
   $('#hint').textContent=lost?`⚠️ 連線中斷了（結束碼 ${lost.code}）：${lost.hint}`:failed?`⚠️ 模擬中斷了（結束碼 ${failed.code}）：${failed.hint}`:!s.device_connected?'⚠️ 插上 iPhone、解鎖、信任（Windows 需 Apple 裝置 app）':(s.tunnel_up?'✓ 可以設定位置了':'按上方連線（需系統管理員）');
   $('#hint').title=lost||failed?((lost||failed).detail||'（無輸出）'):'';
 }
-async function loadBM(){let d;try{d=await api('/api/bookmarks');}catch(e){wasDown=true;return;}if(!d||!Array.isArray(d.bookmarks)||!Array.isArray(d.recents))return;const {bookmarks,recents}=d;  // 斷線：保留畫面上的舊書籤，恢復後 refresh 會重讀
+async function loadBM(){let d;try{d=await api('/api/bookmarks');}catch(e){wasDown=true;return;}
+  const w=$('#bm-warn'),bad=d&&d.damaged||[];w.textContent=d&&d.ok===false?'⚠️ '+(d.error||'書籤讀取失敗'):bad.length?'⚠️ '+bad.join('、')+' 有讀不懂的內容，原檔已備份在使用者資料夾的 .fakegps 裡（'+bad.map(n=>n+'.corrupt-…').join('、')+'）':'';w.hidden=!w.textContent;
+  if(!d||!Array.isArray(d.bookmarks)||!Array.isArray(d.recents))return;const {bookmarks,recents}=d;  // 斷線：保留畫面上的舊書籤，恢復後 refresh 會重讀
   const mk=(arr,box,sec,del)=>{const b=$(box);if(!arr.length){$(sec).style.display='none';return;}$(sec).style.display='';b.innerHTML='';
     arr.forEach(it=>{const e=document.createElement('span');e.className='chip';const t=document.createElement('span');t.textContent='📍 '+(it.name||(it.lat.toFixed(3)+','+it.lon.toFixed(3)));e.append(t);
       if(del){const x=document.createElement('span');x.className='x';x.textContent='✕';e.append(x);}

@@ -1029,12 +1029,19 @@ def _backup_corrupt(path, raw):
         print(f"備份讀不懂的 {path.name} 失敗：{e}")
 
 
-def jload(path, strict=False):
+def jload(path, strict=False, damaged=None):
     """書籤／最近使用是清單；檔案壞掉或被改成別的型別（例如 {}）都當成空的，不讓後面的迴圈出錯。
     記事本存檔會加 BOM，照樣讀得懂；讀不懂的檔案先備份再當成空的。
     strict：要「讀 → 改 → 寫」的呼叫者用。檔案存在但暫時讀不到（防毒或別的程式佔著、權限）時丟 OSError，
-    不能當成空清單：原本下一步存檔就只剩新加的那一筆，整份書籤被蓋掉（12/10 r5）。檔案不存在仍回 []"""
+    不能當成空清單：原本下一步存檔就只剩新加的那一筆，整份書籤被蓋掉（12/10 r5）。檔案不存在仍回 []
+    damaged（清單）：檔案有讀不懂的內容就把檔名加進去，讓畫面告訴使用者"""
     path = Path(path)
+
+    def bad():
+        _backup_corrupt(path, raw)
+        if damaged is not None and raw.strip():
+            damaged.append(path.name)
+
     try:
         raw = path.read_bytes()
     except FileNotFoundError:
@@ -1045,15 +1052,15 @@ def jload(path, strict=False):
         return []
     try:
         data = json.loads(raw.decode("utf-8-sig"))
-    except ValueError:  # 含 UnicodeDecodeError
-        _backup_corrupt(path, raw)
+    except (ValueError, RecursionError):  # 含 UnicodeDecodeError；巢狀過深是 RecursionError
+        bad()
         return []
     if not isinstance(data, list):
-        _backup_corrupt(path, raw)
+        bad()
         return []
     items = [x for x in data if _valid_item(x)]
     if len(items) != len(data):  # 有手改壞的項目：下一次存檔會把它們丟掉，先留原檔
-        _backup_corrupt(path, raw)
+        bad()
     return items
 
 
@@ -1098,7 +1105,7 @@ def _settings_file(strict=False):
         return {}
     try:
         data = json.loads(raw.decode("utf-8-sig"))  # 記事本存的 BOM 也要讀得懂
-    except ValueError:
+    except (ValueError, RecursionError):
         _backup_corrupt(path, raw)
         return {}
     if not isinstance(data, dict):
@@ -1233,9 +1240,13 @@ class H(BaseHTTPRequestHandler):
             if u.path == "/api/status":
                 return self._send(200, status())
             if u.path == "/api/bookmarks":
-                with _store_lock:  # 跟寫入排隊：Windows 上讀的時候開著檔，寫入的 os.replace 會被拒
-                    data = {"bookmarks": jload(BOOKMARKS), "recents": jload(RECENTS)}
-                return self._send(200, data)
+                damaged = []
+                try:
+                    with _store_lock:  # 跟寫入排隊：Windows 上讀的時候開著檔，寫入的 os.replace 會被拒
+                        data = {"bookmarks": jload(BOOKMARKS, True, damaged), "recents": jload(RECENTS, True, damaged)}
+                except OSError as e:  # 暫時讀不到不等於沒有：回空清單的話，畫面上的書籤會整排消失
+                    return self._send(200, {"ok": False, "error": f"書籤檔暫時讀不到（可能被其他程式佔用）：{e}"})
+                return self._send(200, {**data, "damaged": damaged} if damaged else data)
             if u.path == "/api/settings":
                 with _store_lock:
                     data = load_settings()

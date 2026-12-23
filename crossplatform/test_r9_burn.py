@@ -1,5 +1,7 @@
 """2026-12-23 第九輪：網頁連點競態、座標輸入解析、路線中途斷線與錯誤處理。
 只用標準庫、不接手機、不連網；子程序都是假物件。執行：cd crossplatform && py -m unittest test_r9_burn -v"""
+import contextlib
+import io
 import json
 import shutil
 import subprocess
@@ -31,7 +33,7 @@ const fetch=async(p,o)=>{const body=o&&o.body?JSON.parse(o.body):null;if(o&&o.me
   if(r==='wait')return {json:()=>new Promise(res=>pend.push({p,body,res}))};return {json:async()=>r};};
 const tick=async()=>{for(let i=0;i<5;i++)await new Promise(r=>setImmediate(r));};
 const run=new Function('document','L','fetch','setInterval','setTimeout','clearTimeout','prompt','Option',
-  src+';return {pick,nudge,refresh,sendNudge,doSearch,getPicked:()=>picked,running:()=>!!run};');
+  src+';return {pick,nudge,refresh,loadBM,sendNudge,doSearch,getPicked:()=>picked,running:()=>!!run};');
 const map0=any(),ticks=[];
 const route={ok:true,path:[[25,121.5],[25.1,121.6]],distance_m:1000,duration_s:1000,truncated:false};
 (async()=>{const out={},pg=run(document,map0,fetch,f=>ticks.push(f),()=>0,()=>0,()=>'家',any());await tick();
@@ -445,6 +447,70 @@ class UnplugTest(PageCase):
   await pg.refresh();out.sim=els['#t-sim'].textContent;pg.nudge(1,0);await tick();out.sent=sent.length;""")
         self.assertIn("中斷", r["sim"])
         self.assertEqual(r["sent"], 0)
+
+
+class DamagedFilesTest(StateTest):
+    """書籤／設定檔損毀或暫時讀不到"""
+
+    def get(self, path):
+        out = []
+        h = app.H.__new__(app.H)
+        h.path, h._local_only = path, lambda: True
+        h._send = lambda code, b, ctype=None: out.append((code, b))
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            h.do_GET()
+        return out[0]
+
+    def test_unreadable_bookmarks_are_an_error_not_an_empty_list(self):
+        """防毒或記事本佔著檔案：原本回空清單，畫面上的書籤整排消失，看起來像被刪光"""
+        app.jsave(app.BOOKMARKS, [{"name": "家", "lat": 1, "lon": 2}])
+        real = Path.read_bytes
+
+        def locked(p):
+            if p == app.BOOKMARKS:
+                raise PermissionError(13, "locked")
+            return real(p)
+
+        with mock.patch.object(Path, "read_bytes", locked):
+            code, b = self.get("/api/bookmarks")
+        self.assertEqual((code, b["ok"]), (200, False))
+        self.assertIn("讀不到", b["error"])
+        self.assertEqual(len(self.get("/api/bookmarks")[1]["bookmarks"]), 1)
+
+    def test_damaged_bookmarks_are_reported(self):
+        """檔案壞掉時有備份，但沒告訴使用者：書籤不見了也不知道去哪裡找"""
+        self.assertNotIn("damaged", self.get("/api/bookmarks")[1])
+        app.RECENTS.write_text('[{"name":"公司","lat":1,"lon":2},{"name":"x","lat":"壞"}]', encoding="utf-8")
+        for raw in ("{broken", '{"a":1}', "[" * 200000):
+            with self.subTest(raw[:10]):
+                app.BOOKMARKS.write_text(raw, encoding="utf-8")
+                code, b = self.get("/api/bookmarks")
+                self.assertEqual((code, b["bookmarks"], len(b["recents"])), (200, [], 1))
+                self.assertEqual(b["damaged"], ["bookmarks.json", "recents.json"])
+                self.assertIn(raw.encode(), [p.read_bytes() for p in self.tmp.glob("bookmarks.json.corrupt-*")])
+
+    def test_deeply_nested_settings_do_not_break_closing(self):
+        """巢狀過深的檔案丟的是 RecursionError 不是 ValueError：讀設定就出錯，關程式也恢復不了真實位置"""
+        app.SETTINGS.write_text("[" * 200000, encoding="utf-8")
+        self.assertEqual(self.get("/api/settings"), (200, app.SETTINGS_DEFAULT))
+        app._tunnel.update(proc=FakeProc(), host="h", port="1", mounted=True)
+        with mock.patch.object(app, "run", return_value=(0, "", "")):
+            self.assertEqual(app.shutdown(), {"ok": True})
+
+
+class DamagedFilesPageTest(PageCase):
+    def test_page_keeps_the_list_and_explains(self):
+        r = self.page("""
+  const bm={bookmarks:[{name:'家',lat:1,lon:2}],recents:[]};let b=bm;reply=p=>p==='/api/bookmarks'?b:undefined;
+  await pg.loadBM();out.ok=els['#bm-warn'].hidden;
+  b={ok:false,error:'書籤檔暫時讀不到'};await pg.loadBM();out.locked=[els['#bm-warn'].hidden,els['#bm-warn'].textContent,els['#bm-sec'].style.display];
+  b={bookmarks:[],recents:[],damaged:['bookmarks.json']};await pg.loadBM();out.damaged=[els['#bm-warn'].hidden,els['#bm-warn'].textContent];
+  b=bm;await pg.loadBM();out.again=els['#bm-warn'].hidden;""")
+        self.assertEqual((r["ok"], r["again"]), (True, True))
+        self.assertEqual((r["locked"][0], r["locked"][2]), (False, ""))
+        self.assertIn("讀不到", r["locked"][1])
+        self.assertFalse(r["damaged"][0])
+        self.assertIn("bookmarks.json.corrupt-", r["damaged"][1])
 
 
 if __name__ == "__main__":
