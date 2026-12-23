@@ -271,7 +271,7 @@ function nudge(dy,dx){if(!picked){toast('先選一個點',false);return;}if(!dy&
   pick(lat,lon,pickedLabel);if(simOn&&!run)sendNudge([lat,lon]);}  // 同 Swift 版：模擬中才送到手機；路線播放中不打斷
 document.querySelectorAll('#pad button').forEach(b=>b.onclick=()=>{const [dy,dx]=b.dataset.d.split(',').map(Number);nudge(dy,dx);});
 const KEYS={ArrowUp:[1,0],ArrowDown:[-1,0],ArrowLeft:[0,-1],ArrowRight:[0,1]};
-document.addEventListener('keydown',e=>{if(!KEYS[e.key]||/INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName))return;e.preventDefault();nudge(...KEYS[e.key]);});
+document.addEventListener('keydown',e=>{if(!KEYS[e.key]||e.altKey||e.ctrlKey||e.metaKey||/INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName))return;e.preventDefault();nudge(...KEYS[e.key]);});
 refresh();loadBM();setInterval(refresh,4000);
 </script>
 </body>
