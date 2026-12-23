@@ -645,5 +645,32 @@ class RouteProgressTest(PageCase):
         self.assertEqual(r, {"moving": "10%", "stopped": "10%", "arrived": "100%"})
 
 
+class ProgramDownTest(PageCase):
+    """FakeGPS 程式關掉後：畫面不能還說「模擬中」，路線也不能自己走到「已抵達終點」"""
+
+    def test_simulation_state_is_unknown_and_joystick_stops_sending(self):
+        r = self.page("""
+  pg.pick(25,121.5,'家');await pg.refresh();out.before=els['#t-sim'].textContent;
+  reply=()=>new Error('down');await pg.refresh();out.sim=els['#t-sim'].textContent;out.dev=els['#t-dev'].textContent;
+  out.dots=[els['#d-sim'].className,els['#d-dev'].className];
+  sent.length=0;pg.nudge(1,0);await tick();out.sent=sent.length;
+  reply=()=>undefined;await pg.refresh();out.back=els['#t-sim'].textContent;""")
+        self.assertEqual(r["before"], "模擬中")
+        self.assertNotIn("模擬中", r["sim"])
+        self.assertNotIn("手機：", r["dev"])
+        self.assertEqual((r["dots"], r["sent"], r["back"]), (["dot ", "dot "], 0, "模擬中"))
+
+    def test_route_does_not_arrive_while_the_program_is_down(self):
+        r = self.page("""
+  let now=1e12;Date.now=()=>now;pg.pick(25.1,121.6,'終點');reply=p=>p==='/api/route'?route:p==='/api/status'?{...ST,route_duration:1000,route_elapsed:0}:undefined;
+  await els['#b-go'].onclick();await tick();now+=100e3;ticks.at(-1)();
+  reply=()=>new Error('down');await pg.refresh();now+=2000e3;ticks.at(-1)();
+  out.meta=els['#route-meta'].textContent;out.running=pg.running();
+  reply=p=>p==='/api/status'?{...ST,simulating:false}:undefined;await pg.refresh();
+  out.after=els['#route-meta'].textContent;out.end=pg.running();""")
+        self.assertNotIn("已抵達終點", r["meta"] + r["after"])
+        self.assertEqual((r["running"], r["end"]), (True, False))
+
+
 if __name__ == "__main__":
     unittest.main()
