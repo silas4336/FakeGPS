@@ -1,10 +1,16 @@
-"""2026-12-23 第九輪：網頁連點競態、座標輸入解析、路線中途斷線、大圓內插、連接埠獨占、清除與設定的先後。
+"""2026-12-23 第九輪：網頁連點競態、座標輸入解析、路線中途斷線與錯誤處理。
 只用標準庫、不接手機、不連網；子程序都是假物件。執行：cd crossplatform && py -m unittest test_r9_burn -v"""
 import json
 import shutil
 import subprocess
+import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
+
+import app
+from test_r6_edges import FakeProc, StateTest
 
 HERE = Path(__file__).resolve().parent
 
@@ -168,6 +174,90 @@ class CoordInputTest(PageCase):
   pg.pick(-17.7,190.5,'地圖選點');await els['#b-set'].onclick();out.b=[sent[0].body.lat,sent[0].body.lon];
   pg.pick(-17.7,-541,'x');out.c=pg.getPicked()[1];pg.pick(0,180,'y');out.d=pg.getPicked()[1];""")
         self.assertEqual(r, {"b": [-17.7, -169.5], "c": 179, "d": 180})
+
+
+class RouteInterruptedTest(StateTest):
+    """路線走到一半斷線或模擬程序自己結束。_last 在路線一開始就寫成終點，原本中斷後還是終點：
+    重新連線再按「開始移動」，手機會先瞬移到沒走到的終點"""
+    PATH = [(25.0 + k / 1000, 121.5) for k in range(101)]
+
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.object(app, "detect_devices", return_value=[])
+        p.start()
+        self.addCleanup(p.stop)
+        self.tunnel, self.sim = FakeProc(), FakeProc()
+        err = tempfile.TemporaryFile()
+        self.addCleanup(err.close)
+        err.write("ConnectionTerminatedError\nDevice is not in developer mode".encode())
+        app._tunnel.update(proc=self.tunnel, host="h", port="1", mounted=True, tail=None, dev={"name": "x", "udid": "U"})
+        app._sim.update(proc=self.sim, err=err, started=time.monotonic() - 30.5, duration=100, path=self.PATH)
+        app._last.update(lat=self.PATH[-1][0], lon=121.5)
+
+    def later(self, seconds):
+        app._sim["started"] = app._sim["started"] and app._sim["started"] - seconds
+
+    def test_tunnel_drop_freezes_position_where_it_happened(self):
+        self.tunnel.returncode = 1
+        st = app.status()
+        self.assertEqual(st["last"], {"lat": self.PATH[30][0], "lon": 121.5})
+        self.assertIsNone(st["route_duration"])  # 畫面不能繼續演到終點
+        self.later(60)  # 一分鐘後才重新連線：不能算成又往前走了 60 步
+        app.stop_sim()
+        self.assertEqual(app.current_pos(), self.PATH[30])
+
+    def test_sim_process_dying_mid_route_reports_why_and_keeps_position(self):
+        self.sim.returncode = 1
+        self.assertEqual(app.current_pos(), self.PATH[30])
+        st = app.status()
+        self.assertFalse(st["simulating"])
+        self.assertEqual(st["sim_failed"]["code"], 1)
+        self.assertIn("ConnectionTerminatedError", st["sim_failed"]["detail"])
+        self.assertIn("開發者模式", st["sim_failed"]["hint"])
+        app.stop_sim()
+        self.assertEqual(app.current_pos(), self.PATH[30])
+        self.assertIsNone(app.status()["sim_failed"])
+
+    def test_dead_sim_is_seen_even_without_a_status_poll(self):
+        self.sim.returncode = 1
+        app.stop_sim()
+        self.assertEqual(app.current_pos(), self.PATH[30])
+
+    def test_set_failing_after_the_first_second_is_reported(self):
+        """pymobiledevice3 光啟動就常超過 1 秒：之後才失敗的設定，原本畫面只說「未模擬」，查不到原因"""
+        app._sim.update(started=None, duration=None, path=None)
+        self.assertIsNone(app.status()["sim_failed"])
+        self.sim.returncode = 1
+        self.assertIn("ConnectionTerminatedError", app.status()["sim_failed"]["detail"])
+
+    def test_normal_end_and_busy_lock(self):
+        import threading
+        self.sim.returncode = 0  # 走完自己結束：位置是終點、不算失敗
+        self.assertIsNone(app.status()["sim_failed"])
+        self.assertEqual(app.current_pos(), self.PATH[-1])
+        self.sim.returncode = 1
+        got = []
+        with app._sim_lock:  # 設定位置會佔著鎖 1 秒以上：狀態輪詢不能跟著卡住
+            t = threading.Thread(target=lambda: got.append(app.status()))
+            t.start()
+            t.join(2)
+            self.assertFalse(t.is_alive())
+        t.join()
+
+
+class RouteInterruptedPageTest(PageCase):
+    def test_page_says_why_the_route_stopped(self):
+        for extra, words in (("tunnel_up:false,tunnel_lost:{code:1,hint:'USB 鬆了',detail:'d'}", ["連線中斷", "USB 鬆了"]),
+                             ("simulating:false,sim_failed:{code:1,hint:'請開開發者模式',detail:'d'}", ["模擬中斷", "請開開發者模式"])):
+            with self.subTest(extra):
+                r = self.page("""
+  pg.pick(25.1,121.6,'終點');reply=p=>p==='/api/route'?route:p==='/api/status'?{...ST,route_duration:1000}:undefined;
+  await els['#b-go'].onclick();await tick();out.before=pg.running();
+  reply=()=>({...ST,%s});els['#route-meta'].textContent='';await pg.refresh();
+  out.after=pg.running();out.meta=els['#route-meta'].textContent;out.hint=els['#hint'].textContent;""" % extra)
+                self.assertEqual((r["before"], r["after"]), (True, False))
+                self.assertIn(words[0], r["meta"])
+                self.assertIn(words[1], r["hint"])
 
 
 if __name__ == "__main__":

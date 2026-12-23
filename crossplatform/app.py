@@ -768,9 +768,33 @@ def route_index(started, n):
     return max(0, min(int(time.monotonic() - started), n - 1))
 
 
+def _note_interrupted():
+    """路線走到一半斷線、或模擬程序自己出錯結束：把最近位置停在當下走到的點，並留下原因給畫面顯示。
+    _last 在路線一開始就寫成終點，不停住的話，重新連線後的下一條路線會先瞬移到沒走到的終點。
+    鎖被佔著（設定位置要等 1 秒以上）就跳過，下次再看：狀態輪詢不能跟著卡住"""
+    if not _sim_lock.acquire(blocking=False):
+        return
+    try:
+        p = _sim["proc"]
+        if p is None:
+            return
+        crashed = p.poll() is not None and p.returncode != 0
+        if _sim.get("path") and (crashed or tunnel_lost()):
+            pt = _sim["path"][route_index(_sim["started"], len(_sim["path"]))]
+            _last.update(lat=pt[0], lon=pt[1])
+            _sim.update(started=None, duration=None, path=None)
+        if crashed and not _sim.get("failed"):
+            detail = _sim_error()
+            _sim["failed"] = {"code": p.returncode, "detail": detail,
+                              "hint": hint_for(detail, "位置可能沒有送到手機，請再試一次；還是不行就重新開啟程式再連線")}
+    finally:
+        _sim_lock.release()
+
+
 def current_pos():
     """路線的預設起點：路線播放中是現在走到的點。_last 在路線一開始就寫成終點，
     直接拿來用的話，走到一半改去別處會先瞬移到舊終點再出發"""
+    _note_interrupted()
     sim = dict(_sim)
     if sim.get("path") and proc_alive(sim["proc"]):
         return tuple(sim["path"][route_index(sim["started"], len(sim["path"]))])
@@ -783,6 +807,7 @@ def stop_sim():
 
 
 def _stop_sim():
+    _note_interrupted()  # 已經斷線或當掉的路線：位置停在那時候，不是現在才算
     p = _sim["proc"]
     if proc_alive(p):
         _kill_tree(p)
@@ -793,7 +818,7 @@ def _stop_sim():
         _release_job(p)
     if _sim["err"]:
         _sim["err"].close()
-    _sim.update(proc=None, err=None, started=None, duration=None, path=None)
+    _sim.update(proc=None, err=None, started=None, duration=None, path=None, failed=None)
 
 
 CLEAR_TIMEOUT = 15  # 秒；手機卡住時清除不該佔太久（原本用 run 預設 90 秒且鎖住 _sim_lock）
@@ -877,6 +902,7 @@ def shutdown(final=False):
 
 
 def status():
+    _note_interrupted()
     tun = dict(_tunnel)
     tunnel_up = tunnel_ready()
     # tunnel 活著就代表裝置在，不必再偵測；否則用快取（最多 DEVICE_TTL 秒重偵測一次）
@@ -895,6 +921,7 @@ def status():
         "tunnel_up": tunnel_up,
         "tunnel_lost": tunnel_lost(),
         "simulating": bool(sim_alive),
+        "sim_failed": sim.get("failed"),
         "step": tun["step"],
         "last": last if last["lat"] is not None else None,
         "route_elapsed": (round(max(0.0, time.monotonic() - started))

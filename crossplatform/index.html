@@ -138,13 +138,13 @@ async function refresh(){const run0=run;let s;try{s=await api('/api/status');}ca
   $('#d-tun').className='dot '+(s.tunnel_up?'on':'');$('#t-tun').textContent=s.tunnel_up?'已連線':'未連線';
   $('#d-sim').className='dot '+(s.simulating?'on':'');$('#t-sim').textContent=s.simulating?'模擬中':'未模擬';
   lastPos=s.last?[s.last.lat,s.last.lon]:null;if(!routeStart)$('#s-start').textContent=lastPos?'最近設定的位置':'尚未設定（先設定一次位置）';
+  const lost=!s.tunnel_up&&s.tunnel_lost,failed=!lost&&s.sim_failed;
   // 只看路線開始之後才問的狀態：路線開始前送出、晚回來的那次會說「沒在模擬」，不能把剛開始的路線收掉。
   // route_duration 是空的＝模擬還在，但已經換成固定位置（按了設定、別的分頁改的）
-  if(run&&run===run0&&(!s.simulating||s.route_duration==null))endRun(run.elapsed()>=run.dur?'已抵達終點':'已停止');
+  if(run&&run===run0&&(!s.simulating||s.route_duration==null))endRun(lost?'連線中斷，已停止':failed?'模擬中斷，已停止':run.elapsed()>=run.dur?'已抵達終點':'已停止');
   $('#b-conn').disabled=connecting||!s.device_connected||s.tunnel_up;
-  const lost=!s.tunnel_up&&s.tunnel_lost;
-  $('#hint').textContent=lost?`⚠️ 連線中斷了（結束碼 ${lost.code}）：${lost.hint}`:!s.device_connected?'⚠️ 插上 iPhone、解鎖、信任（Windows 需 Apple 裝置 app）':(s.tunnel_up?'✓ 可以設定位置了':'按上方連線（需系統管理員）');
-  $('#hint').title=lost?(lost.detail||'（無輸出）'):'';
+  $('#hint').textContent=lost?`⚠️ 連線中斷了（結束碼 ${lost.code}）：${lost.hint}`:failed?`⚠️ 模擬中斷了（結束碼 ${failed.code}）：${failed.hint}`:!s.device_connected?'⚠️ 插上 iPhone、解鎖、信任（Windows 需 Apple 裝置 app）':(s.tunnel_up?'✓ 可以設定位置了':'按上方連線（需系統管理員）');
+  $('#hint').title=lost||failed?((lost||failed).detail||'（無輸出）'):'';
 }
 async function loadBM(){let d;try{d=await api('/api/bookmarks');}catch(e){wasDown=true;return;}if(!d||!Array.isArray(d.bookmarks)||!Array.isArray(d.recents))return;const {bookmarks,recents}=d;  // 斷線：保留畫面上的舊書籤，恢復後 refresh 會重讀
   const mk=(arr,box,sec,del)=>{const b=$(box);if(!arr.length){$(sec).style.display='none';return;}$(sec).style.display='';b.innerHTML='';
