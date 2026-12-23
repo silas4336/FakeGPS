@@ -711,5 +711,18 @@ class StopThenArrowTest(PageCase):
         self.assertEqual(r["sent"], ["/api/stop"])
 
 
+class ConnectStepTest(PageCase):
+    def test_late_progress_does_not_overwrite_the_result(self):
+        """連線完成前問的進度比較晚回來：步驟又變回「③ 掛載 DDI」進行中"""
+        r = self.page("""
+  const steps=['detect','tunnel','mount'].map(()=>({className:''}));
+  document.querySelectorAll=s=>s==='#steps span'?steps:[];
+  let go;reply=p=>p==='/api/start'||p==='/api/status'?'wait':undefined;
+  const done=els['#b-conn'].onclick();await tick();ticks.at(-1)();await tick();
+  pend.find(x=>x.p==='/api/start').res({ok:true});await tick();
+  pend.find(x=>x.p==='/api/status').res({...ST,step:'mount'});await tick();out.steps=steps.map(x=>x.className);""")
+        self.assertEqual(r["steps"], ["done", "done", "done"])
+
+
 if __name__ == "__main__":
     unittest.main()

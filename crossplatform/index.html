@@ -186,7 +186,7 @@ const STEPS=['detect','tunnel','mount'];
 function showStep(cur,bad){$('#steps').hidden=false;const i=STEPS.indexOf(cur);
   document.querySelectorAll('#steps span').forEach((e,k)=>e.className=k<i||(!cur&&!bad)?'done':k===i?(bad?'bad':'cur'):'');}
 $('#b-conn').onclick=async()=>{if(connecting)return;connecting=true;$('#b-conn').disabled=true;$('#b-conn').textContent='連線中…';$('#err').hidden=true;showStep('detect');
-  const poll=setInterval(async()=>{const s=await api('/api/status').catch(()=>({}));if(s.step)showStep(s.step);},700);
+  const poll=setInterval(async()=>{const s=await api('/api/status').catch(()=>({}));if(connecting&&s.step)showStep(s.step);},700);
   // 連線途中程式被關掉：原本按鈕永遠停在「連線中…」、輪詢也停不下來
   const r=await api('/api/start',{method:'POST'}).catch(()=>({ok:false,step:'detect',error:'連不到 FakeGPS 程式'}));clearInterval(poll);connecting=false;$('#b-conn').textContent='🔌 連線手機';
   if(r.ok){showStep(null);toast('tunnel 已建立');}
