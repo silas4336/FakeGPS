@@ -434,5 +434,18 @@ class ClearVersusSetTest(StateTest):
         self.assertIsNone(app._sim["proc"])
 
 
+class UnplugTest(PageCase):
+    """裝置中途拔掉：tunnel 已經結束，但模擬子程序還掛著，後端照實回 simulating=true。
+    畫面原本一直顯示「模擬中」，按搖桿每次都送、每次都失敗"""
+
+    def test_page_says_interrupted_and_joystick_stops_sending(self):
+        r = self.page("""
+  pg.pick(25,121.5,'家');await pg.refresh();
+  reply=p=>p==='/api/status'?{...ST,tunnel_up:false,simulating:true,tunnel_lost:{code:1,hint:'USB 鬆了',detail:''}}:undefined;
+  await pg.refresh();out.sim=els['#t-sim'].textContent;pg.nudge(1,0);await tick();out.sent=sent.length;""")
+        self.assertIn("中斷", r["sim"])
+        self.assertEqual(r["sent"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

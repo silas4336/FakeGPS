@@ -140,11 +140,11 @@ async function refresh(){const run0=run;let s;try{s=await api('/api/status');}ca
   $('#d-dev').className='dot '+(s.device_connected?'on':'off');$('#t-dev').textContent=s.device_connected?('手機：'+s.device_name):'未偵測到手機';
   const sel=$('#dev-sel'),devs=s.devices||[];sel.hidden=devs.length<2;sel.disabled=s.tunnel_up;
   if(sel.dataset.k!==JSON.stringify(devs)){sel.dataset.k=JSON.stringify(devs);sel.replaceChildren(...devs.map(d=>new Option(d.name+(d.version?' (iOS '+d.version+')':''),d.udid)));}
-  sel.value=s.device_udid||'';simOn=s.simulating;
+  sel.value=s.device_udid||'';const lost=!s.tunnel_up&&s.tunnel_lost,failed=!lost&&s.sim_failed;
+  simOn=s.simulating&&!lost;  // 線拔掉後模擬程序可能還掛著，但已經送不到手機：不算模擬中，搖桿也不送
   $('#d-tun').className='dot '+(s.tunnel_up?'on':'');$('#t-tun').textContent=s.tunnel_up?'已連線':'未連線';
-  $('#d-sim').className='dot '+(s.simulating?'on':'');$('#t-sim').textContent=s.simulating?'模擬中':'未模擬';
+  $('#d-sim').className='dot '+(simOn?'on':'');$('#t-sim').textContent=simOn?'模擬中':s.simulating?'模擬已中斷（手機可能還停在模擬位置）':'未模擬';
   lastPos=s.last?[s.last.lat,s.last.lon]:null;if(!routeStart)$('#s-start').textContent=lastPos?'最近設定的位置':'尚未設定（先設定一次位置）';
-  const lost=!s.tunnel_up&&s.tunnel_lost,failed=!lost&&s.sim_failed;
   // 只看路線開始之後才問的狀態：路線開始前送出、晚回來的那次會說「沒在模擬」，不能把剛開始的路線收掉。
   // route_duration 是空的＝模擬還在，但已經換成固定位置（按了設定、別的分頁改的）
   if(run&&run===run0&&(!s.simulating||s.route_duration==null))endRun(lost?'連線中斷，已停止':failed?'模擬中斷，已停止':run.elapsed()>=run.dur?'已抵達終點':'已停止');
