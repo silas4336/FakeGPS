@@ -775,5 +775,16 @@ class ChipRecentsTest(PageCase):
         self.assertEqual((r["sent"], r["gets"]), (["/api/set"], 1))
 
 
+class ConnectThenProgramDownTest(PageCase):
+    def test_last_connect_result_is_dropped_when_the_program_is_down(self):
+        """程式關掉後「①②③」還是綠的；連線途中程式被關，重開後紅框還寫「連不到 FakeGPS 程式」"""
+        r = self.page("""
+  await els['#b-conn'].onclick();await tick();out.ok=els['#steps'].hidden;
+  reply=()=>new Error('down');await pg.refresh();out.down=els['#steps'].hidden;
+  await els['#b-conn'].onclick();await tick();
+  reply=p=>p==='/api/status'?{...ST,tunnel_up:false,simulating:false}:undefined;await pg.refresh();out.back=[els['#steps'].hidden,els['#err'].hidden];""")
+        self.assertEqual(r, {"ok": False, "down": True, "back": [True, True]})
+
+
 if __name__ == "__main__":
     unittest.main()

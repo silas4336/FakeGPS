@@ -137,6 +137,8 @@ function pick(lat,lon,label){picked=[lat,wrapLon(lon)];pickedLabel=label||"";$('
   if(!marker){marker=L.marker([lat,lon],{draggable:true}).addTo(map);marker.on('dragend',e=>{const p=e.target.getLatLng();pick(p.lat,p.lng,'拖曳');});}
   else marker.setLatLng([lat,lon]); $('#s-end').textContent=label||'選取點'; map.panTo([lat,lon]);}
 
+// 上次按「連線手機」的步驟和紅框已經不符合現況：收起來
+function dropShown(){$('#steps').hidden=$('#err').hidden=true;shown=null;}
 // 按了設定／清除／停止／開始移動：查到一半的路線作廢，搖桿還在排隊的那一點也丟掉（不丟的話，清除之後它才送出，手機又回到假位置）
 function newOp(){nudgeNext=null;return ++routeReq;}
 // 狀態照「問的先後」採用：先問的比較晚回來就丟掉，不然清除之後畫面又變回「模擬中」，按一下方向鍵手機就回到假位置
@@ -145,7 +147,7 @@ async function refresh(){const run0=run,at=run?run.elapsed():0,op0=routeReq,my=+
     $('#d-tun').className='dot off';$('#t-tun').textContent='連不到 FakeGPS 程式';
     simOn=false;$('#d-dev').className=$('#d-sim').className='dot ';$('#t-dev').textContent='手機狀態不明';$('#t-sim').textContent='模擬狀態不明';  // 舊狀態不能當真：搖桿也不送
     if(run&&run===run0&&!run.down){run.down=true;$('#route-meta').textContent+=' · 連不到程式，進度暫停';}  // 不然會自己走到「已抵達終點」
-    $('#hint').textContent='⚠️ 連不到 FakeGPS 程式：請確認視窗還開著，重開後這頁會自動恢復';$('#b-conn').disabled=true;wasDown=true;return;}
+    $('#hint').textContent='⚠️ 連不到 FakeGPS 程式：請確認視窗還開著，重開後這頁會自動恢復';$('#b-conn').disabled=true;wasDown=true;if(!connecting)dropShown();return;}
   if(my<seen)return;seen=my;
   if(!s||s.ok===false){$('#hint').textContent='⚠️ 伺服器內部錯誤：'+(s&&s.error||'請查看終端機輸出');return;}
   if(wasDown){wasDown=false;loadSettings();loadBM();}  // 斷線期間畫面可能跟伺服器不一致：恢復後以伺服器為準
@@ -156,7 +158,7 @@ async function refresh(){const run0=run,at=run?run.elapsed():0,op0=routeReq,my=+
   sel.value=s.device_udid||'';const lost=!s.tunnel_up&&s.tunnel_lost,failed=!lost&&s.sim_failed;
   simOn=s.simulating&&!lost;  // 線拔掉後模擬程序可能還掛著，但已經送不到手機：不算模擬中，搖桿也不送
   $('#d-tun').className='dot '+(s.tunnel_up?'on':'');$('#t-tun').textContent=s.tunnel_up?'已連線':'未連線';
-  if(!connecting&&shown!==null&&shown!==!!s.tunnel_up){$('#steps').hidden=$('#err').hidden=true;shown=null;}  // 後來斷線了、或別處連上了：上次按連線的結果不能留著
+  if(!connecting&&shown!==null&&shown!==!!s.tunnel_up)dropShown();  // 後來斷線了、或別處連上了：上次按連線的結果不能留著
   $('#d-sim').className='dot '+(simOn?'on':'');$('#t-sim').textContent=simOn?'模擬中':s.simulating?'模擬已中斷（手機可能還停在模擬位置）':'未模擬';
   lastPos=s.last?[s.last.lat,s.last.lon]:null;if(!routeStart)$('#s-start').textContent=lastPos?'最近設定的位置':'尚未設定（先設定一次位置）';
   // 只看路線開始之後才問的狀態：路線開始前送出、晚回來的那次會說「沒在模擬」，不能把剛開始的路線收掉。
