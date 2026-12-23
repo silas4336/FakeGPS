@@ -632,5 +632,18 @@ class StatusOrderTest(PageCase):
         self.assertEqual(r["sent"], 0)
 
 
+class RouteProgressTest(PageCase):
+    def test_bar_stays_where_the_route_was_stopped(self):
+        """走到一半按停止，進度條卻跳到 100%，看起來像走完了"""
+        r = self.page("""
+  let now=1e12;Date.now=()=>now;const n0=ticks.length;
+  pg.pick(25.1,121.6,'終點');const long={...route,path:Array.from({length:1001},(_,i)=>[25+i/1e4,121.5])};
+  reply=p=>p==='/api/route'?long:p==='/api/status'?{...ST,route_duration:1000}:undefined;
+  await els['#b-go'].onclick();await tick();now+=100e3;ticks.at(-1)();out.moving=els['#route-bar'].style.width;
+  await els['#b-stop'].onclick();out.stopped=els['#route-bar'].style.width;
+  await els['#b-go'].onclick();await tick();now+=1000e3;ticks.at(-1)();out.arrived=els['#route-bar'].style.width;""")
+        self.assertEqual(r, {"moving": "10%", "stopped": "10%", "arrived": "100%"})
+
+
 if __name__ == "__main__":
     unittest.main()
