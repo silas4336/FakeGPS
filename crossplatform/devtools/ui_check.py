@@ -188,6 +188,18 @@ def main():
             page.click("#b-stop")
             page.wait_for_function("document.querySelector('#b-stop').hidden", timeout=5000)
 
+            # 版面：390px 寬時提示用得到整個寬度、勾選框跟文字同一行、方向鍵不蓋住面板、沒有橫向捲動
+            size = page.viewport_size
+            page.set_viewport_size({"width": 390, "height": 844})
+            box = page.evaluate("""()=>{toast('失敗：'+'很長的錯誤訊息'.repeat(8),false);const r=s=>document.querySelector(s).getBoundingClientRect();
+                const c=r('#restore-exit'),t=document.createRange();t.selectNodeContents(document.querySelector('#restore-exit').parentNode.lastChild);const l=t.getBoundingClientRect();
+                return {toast:r('#toast').width,left:r('#toast').left,sameLine:c.top<l.bottom&&l.top<c.bottom&&c.right<=l.left+8,
+                    gap:r('#panel').top-r('#pad').bottom,wide:document.documentElement.scrollWidth}}""")
+            check(box["toast"] > 300 and box["left"] >= 0, f"390px 時提示被擠成窄窄一條：{box}")
+            check(box["sameLine"], f"「關閉程式時恢復真實位置」的勾選框跟文字分成兩行：{box}")
+            check(box["gap"] >= 0 and box["wide"] <= 390, f"390px 版面重疊或超出：{box}")
+            page.set_viewport_size(size)
+
             # 4. 程式關掉：提示、按鈕停用、按清除／開始移動不丟例外
             down["on"] = True
             left = srv.close()
