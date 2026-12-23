@@ -615,5 +615,22 @@ class ReloadDuringRouteTest(PageCase):
         self.assertEqual(r, {"finished": False, "cleared": False})
 
 
+class StatusOrderTest(PageCase):
+    def test_older_status_does_not_overwrite_a_newer_one(self):
+        """清除之前問的狀態比較晚回來：畫面又變回「模擬中」，按一下方向鍵手機就回到假位置"""
+        r = self.page("""
+  pg.pick(25,121.5,'家');reply=p=>p==='/api/status'?'wait':undefined;const old=pg.refresh();await tick();
+  reply=p=>p==='/api/status'?{...ST,simulating:false}:undefined;await els['#b-clear'].onclick();await tick();
+  pend[0].res(ST);await old;out.sim=els['#t-sim'].textContent;
+  sent.length=0;pg.nudge(1,0);await tick();out.sent=sent.length;""")
+        self.assertEqual(r, {"sim": "未模擬", "sent": 0})
+
+    def test_status_arriving_while_clear_is_running(self):
+        r = self.page("""
+  pg.pick(25,121.5,'家');reply=p=>'wait';const old=pg.refresh();await tick();els['#b-clear'].onclick();await tick();
+  pend[0].res(ST);await old;sent.length=0;pg.nudge(1,0);await tick();out.sent=sent.length;""")
+        self.assertEqual(r["sent"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

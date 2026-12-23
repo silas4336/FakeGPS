@@ -133,8 +133,11 @@ function pick(lat,lon,label){picked=[lat,wrapLon(lon)];pickedLabel=label||"";$('
 
 // 按了設定／清除／停止／開始移動：查到一半的路線作廢，搖桿還在排隊的那一點也丟掉（不丟的話，清除之後它才送出，手機又回到假位置）
 function newOp(){nudgeNext=null;return ++routeReq;}
-async function refresh(){const run0=run,op0=routeReq;let s;try{s=await api('/api/status');}catch(e){  // FakeGPS 程式關掉或重啟中：原本每 4 秒丟一次未接住的例外，畫面停在舊狀態
+// 狀態照「問的先後」採用：先問的比較晚回來就丟掉，不然清除之後畫面又變回「模擬中」，按一下方向鍵手機就回到假位置
+let asked=0,seen=0;
+async function refresh(){const run0=run,op0=routeReq,my=++asked;let s;try{s=await api('/api/status');}catch(e){if(my<seen)return;seen=my;  // FakeGPS 程式關掉或重啟中：原本每 4 秒丟一次未接住的例外，畫面停在舊狀態
     $('#d-tun').className='dot off';$('#t-tun').textContent='連不到 FakeGPS 程式';$('#hint').textContent='⚠️ 連不到 FakeGPS 程式：請確認視窗還開著，重開後這頁會自動恢復';$('#b-conn').disabled=true;wasDown=true;return;}
+  if(my<seen)return;seen=my;
   if(!s||s.ok===false){$('#hint').textContent='⚠️ 伺服器內部錯誤：'+(s&&s.error||'請查看終端機輸出');return;}
   if(wasDown){wasDown=false;loadSettings();loadBM();}  // 斷線期間畫面可能跟伺服器不一致：恢復後以伺服器為準
   $('#os').textContent=s.os;
@@ -211,7 +214,7 @@ $('#b-set').onclick=async()=>{const p=typed('請先選地點或輸入座標');if
 function loadSettings(){api('/api/settings').then(s=>{if(s&&typeof s.restore_on_exit==='boolean')$('#restore-exit').checked=s.restore_on_exit;}).catch(()=>{wasDown=true;});}  // 讀不到：等 refresh 偵測恢復後重讀
 loadSettings();
 $('#restore-exit').onchange=async e=>{const v=e.target.checked,r=await apiOk('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({restore_on_exit:v})});if(!r.ok){e.target.checked=!v;}toast(r.ok?(v?'關閉程式時會恢復真實位置':'關閉程式後保留模擬位置'):(r.error||'設定失敗'),r.ok);};
-$('#b-clear').onclick=async()=>{newOp();simOn=false;const r=await api('/api/clear',{method:'POST'}).catch(()=>({ok:false,error:'連不到 FakeGPS 程式'}));toast(r.ok?'已清除，恢復真實 GPS':(r.error||'清除失敗'),r.ok);refresh();};
+$('#b-clear').onclick=async()=>{newOp();simOn=false;seen=asked+1;const r=await api('/api/clear',{method:'POST'}).catch(()=>({ok:false,error:'連不到 FakeGPS 程式'}));toast(r.ok?'已清除，恢復真實 GPS':(r.error||'清除失敗'),r.ok);refresh();};
 $('#b-star').onclick=async()=>{const p=typed('請先選一個地點');if(!p)return;const name=prompt('書籤名稱：',pickedLabel||'');if(!name)return;
   const r=await apiOk('/api/bookmarks/add',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,lat:p[0],lon:p[1]})});toast(r.ok?('已加書籤：'+name):('書籤沒存成：'+(r.error||'')),r.ok);loadBM();};
 document.querySelectorAll('#speed button').forEach(b=>b.onclick=()=>{speed=b.dataset.m;document.querySelectorAll('#speed button').forEach(x=>x.classList.toggle('sel',x===b));});
