@@ -765,5 +765,15 @@ class ShortcutKeyTest(PageCase):
         self.assertEqual(r, {"mod": [0, 0], "plain": [1, 1]})
 
 
+class ChipRecentsTest(PageCase):
+    def test_recents_list_updates_after_clicking_a_bookmark(self):
+        """點書籤會記進「最近使用」，畫面卻要等下次別的操作才更新"""
+        r = self.page("""
+  let gets=0;reply=p=>{if(p==='/api/bookmarks'){gets++;return {bookmarks:[{name:'家',lat:1,lon:2}],recents:[]};}};
+  document.createElement=()=>{const c={},e=any();e.querySelector=s=>c[s]??=any();made.push(e);return e;};
+  made.length=0;await pg.loadBM();gets=0;await made[0].querySelector('span').onclick();await tick();out.sent=sent.map(x=>x.p);out.gets=gets;""")
+        self.assertEqual((r["sent"], r["gets"]), (["/api/set"], 1))
+
+
 if __name__ == "__main__":
     unittest.main()

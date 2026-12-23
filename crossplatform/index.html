@@ -178,7 +178,7 @@ async function loadBM(){let d;try{d=await api('/api/bookmarks');}catch(e){wasDow
   const mk=(arr,box,sec,del)=>{const b=$(box);if(!arr.length){$(sec).style.display='none';return;}$(sec).style.display='';b.innerHTML='';
     arr.forEach(it=>{const e=document.createElement('span');e.className='chip';const t=document.createElement('span');t.textContent='📍 '+(it.name||(it.lat.toFixed(3)+','+it.lon.toFixed(3)));e.append(t);
       if(del){const x=document.createElement('span');x.className='x';x.textContent='✕';e.append(x);}
-      e.querySelector('span').onclick=async()=>{pick(it.lat,it.lon,it.name);newOp();const r=await apiOk('/api/set',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({lat:it.lat,lon:it.lon,label:it.name})});if(r.ok)endRun('已改為固定位置');toast(r.ok?('已送出：'+it.name):('失敗：'+(r.error||'')),r.ok);refresh();};
+      e.querySelector('span').onclick=async()=>{pick(it.lat,it.lon,it.name);newOp();const r=await apiOk('/api/set',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({lat:it.lat,lon:it.lon,label:it.name})});if(r.ok)endRun('已改為固定位置');toast(r.ok?('已送出：'+it.name):('失敗：'+(r.error||'')),r.ok);refresh();loadBM();};
       if(del)e.querySelector('.x').onclick=async(ev)=>{ev.stopPropagation();const r=await apiOk('/api/bookmarks/del',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:it.name})});if(!r.ok)toast('書籤沒刪掉：'+(r.error||''),false);loadBM();};
       b.appendChild(e);});};
   mk(bookmarks,'#bm','#bm-sec',true); mk(recents,'#rc','#rc-sec',false);}
