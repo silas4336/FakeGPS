@@ -686,5 +686,18 @@ class MapOfflineTest(PageCase):
         self.assertEqual(r["sent"], ["/api/set", "/api/set", "/api/route", "/api/stop"])
 
 
+class OtherTabRouteTest(PageCase):
+    def test_route_replaced_in_another_tab(self):
+        """別的分頁改走另一條路線：這頁還照舊路線的時間倒數，會提早說「已抵達終點」並收掉「停止」"""
+        r = self.page("""
+  let now=1e12;Date.now=()=>now;pg.pick(25.1,121.6,'終點');let st={...ST,route_duration:1000,route_elapsed:0};
+  reply=p=>p==='/api/route'?route:p==='/api/status'?st:undefined;await els['#b-go'].onclick();await tick();
+  const n=ticks.length;now+=100e3;st={...st,route_elapsed:101};await pg.refresh();out.same=ticks.length===n;
+  now+=800e3;st={...st,route_duration:3000,route_elapsed:300};await pg.refresh();out.bar=els['#route-bar'].style.width;
+  now+=150e3;ticks.at(-1)();out.running=pg.running();out.meta=els['#route-meta'].textContent;""")
+        self.assertEqual((r["same"], r["bar"], r["running"]), (True, "10%", True))
+        self.assertNotIn("已抵達終點", r["meta"])
+
+
 if __name__ == "__main__":
     unittest.main()
