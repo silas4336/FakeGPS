@@ -672,5 +672,19 @@ class ProgramDownTest(PageCase):
         self.assertEqual((r["running"], r["end"]), (True, False))
 
 
+class MapOfflineTest(PageCase):
+    def test_page_works_without_the_map_library(self):
+        """沒有網路時 Leaflet 載不下來：整支程式停在建地圖那行，狀態永遠是「偵測中…」，也不說為什麼"""
+        r = self.page("""
+  const n0=ticks.length,p2=run(document,undefined,fetch,f=>ticks.push(f),()=>0,()=>0,()=>'家',any());await tick();
+  out.poll=ticks.length>n0;out.sim=els['#t-sim'].textContent;out.map=els['#map'].textContent;
+  document.querySelector('#lat').value='25';document.querySelector('#lon').value='121.5';sent.length=0;await els['#b-set'].onclick();els['#b-start'].onclick();
+  p2.nudge(1,0);p2.nudge(0,0);await tick();reply=p=>p==='/api/route'?route:undefined;
+  await els['#b-go'].onclick();out.running=p2.running();ticks.at(-1)();await els['#b-stop'].onclick();out.sent=sent.map(x=>x.p);""")
+        self.assertEqual((r["poll"], r["sim"], r["running"]), (True, "模擬中", True))
+        self.assertIn("地圖", r["map"])
+        self.assertEqual(r["sent"], ["/api/set", "/api/set", "/api/route", "/api/stop"])
+
+
 if __name__ == "__main__":
     unittest.main()

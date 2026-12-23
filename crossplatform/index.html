@@ -13,6 +13,7 @@
          background:var(--bg); height:100vh; overflow:hidden; }
   #app { position:relative; height:100vh; }
   #map { position:absolute; inset:0; }
+  #map.nomap { display:grid; place-content:center; padding:16px 16px 16px 360px; text-align:center; color:var(--dim); }
   #panel { position:absolute; top:14px; left:14px; width:330px; max-height:calc(100vh - 28px);
            overflow:auto; background:var(--panel); backdrop-filter:blur(20px);
            border:1px solid var(--line); border-radius:18px; padding:16px; z-index:1000; }
@@ -49,7 +50,7 @@
   #t-dev{min-width:0;overflow-wrap:anywhere}
   /* 窄視窗：地圖在上、面板在下，方向鍵放地圖右上（圖層鈕下面），不互相遮住 */
   @media (max-width:640px){
-    #map{bottom:50vh} #panel{top:auto;left:0;right:0;bottom:0;width:auto;height:50vh;max-height:none;border-radius:18px 18px 0 0}
+    #map{bottom:50vh} #map.nomap{padding:16px 176px 16px 16px} #panel{top:auto;left:0;right:0;bottom:0;width:auto;height:50vh;max-height:none;border-radius:18px 18px 0 0}
     #pad{top:62px;right:10px;bottom:auto}
   }
 </style>
@@ -119,7 +120,11 @@
 
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script>
-const $=s=>document.querySelector(s); let simOn=false,nudgeBusy=false,nudgeNext=null,routeLine=null,mover=null,map,marker,startMarker,picked=null,pickedLabel="",routeStart=null,lastPos=null,run=null,speed="walk",tmr=null,toastTmr=null,lastReq=0,routeReq=0;
+const $=s=>document.querySelector(s);
+// 沒有網路時 Leaflet 載不下來：原本整支程式停在建地圖那行，狀態永遠是「偵測中…」。換成什麼都不做的地圖，其他功能照用
+if(typeof L==='undefined'){const nil=new Proxy(function(){},{get:()=>nil,apply:()=>nil});var L=nil;
+  $('#map').className='nomap';$('#map').textContent='⚠️ 地圖載不下來（需要網路）。仍可用座標或書籤設定位置；連上網路後重新整理這頁。';}
+let simOn=false,nudgeBusy=false,nudgeNext=null,routeLine=null,mover=null,map,marker,startMarker,picked=null,pickedLabel="",routeStart=null,lastPos=null,run=null,speed="walk",tmr=null,toastTmr=null,lastReq=0,routeReq=0;
 function toast(m,ok=true){const t=$('#toast');t.textContent=m;t.style.borderColor=ok?'var(--green)':'var(--red)';t.classList.add('show');clearTimeout(toastTmr);toastTmr=setTimeout(()=>t.classList.remove('show'),2600);}
 const api=(p,o)=>fetch(p,o).then(r=>r.json());
 const DOWN='連不到 FakeGPS 程式';  // 程式關掉時 fetch 會丟例外：按鈕類請求一律改回 {ok:false} 讓畫面提示，不留未接住的例外
