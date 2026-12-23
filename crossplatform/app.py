@@ -739,7 +739,9 @@ def _set_location(lat, lon):
 def _spawn_sim(cmd):
     err = tempfile.TemporaryFile()  # 不用 PIPE：長駐程序輸出多時 pipe 會塞住
     try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=err, env=child_env())
+        # 自己的 stdin，一直開著不寫：pymobiledevice3 送完位置後等「按 Enter 結束」。原本共用主控台的 stdin，
+        # 使用者在 FakeGPS 視窗按一下 Enter（或 stdin 是空的）模擬就默默結束，手機回到真實位置
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=err, env=child_env())
     except BaseException:
         err.close()
         raise
@@ -853,6 +855,8 @@ def _stop_sim():
             _last.update(lat=pt[0], lon=pt[1])
     elif p is not None:
         _release_job(p)
+    if p is not None:
+        _close_pipes(p)
     if _sim["err"]:
         _sim["err"].close()
     _sim.update(proc=None, err=None, started=None, duration=None, path=None, failed=None)

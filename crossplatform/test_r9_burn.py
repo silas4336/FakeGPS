@@ -513,5 +513,21 @@ class DamagedFilesPageTest(PageCase):
         self.assertIn("bookmarks.json.corrupt-", r["damaged"][1])
 
 
+class ConsoleEnterTest(unittest.TestCase):
+    """pymobiledevice3 送完位置後等「按 Enter 結束」：在 FakeGPS 的視窗按 Enter 不能把模擬關掉"""
+
+    def test_enter_in_the_window_does_not_end_the_simulation(self):
+        child = "import sys; sys.stdin.readline()"  # 跟 wait_return 一樣：讀到一行（或 EOF）就結束
+        code = ("import sys,time,app\n"
+                "p=app._spawn_sim([sys.executable,'-c',%r]); time.sleep(1.5)\n"
+                "print('alive' if app.proc_alive(p) else 'gone'); app.stop_sim()\n"
+                "print(app.proc_alive(p), p.stdin is None or p.stdin.closed)" % child)
+        for typed in ("\n", ""):  # 按了 Enter；沒有主控台（stdin 是空的）
+            with self.subTest(repr(typed)):
+                r = subprocess.run([sys.executable, "-c", code], cwd=HERE, input=typed, capture_output=True,
+                                   text=True, timeout=30)
+                self.assertEqual(r.stdout.split(), ["alive", "False", "True"], r.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
