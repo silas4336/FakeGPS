@@ -3,7 +3,9 @@
 import json
 import shutil
 import subprocess
+import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -232,7 +234,6 @@ class RouteInterruptedTest(StateTest):
         self.assertIn("ConnectionTerminatedError", app.status()["sim_failed"]["detail"])
 
     def test_normal_end_and_busy_lock(self):
-        import threading
         self.sim.returncode = 0  # 走完自己結束：位置是終點、不算失敗
         self.assertIsNone(app.status()["sim_failed"])
         self.assertEqual(app.current_pos(), self.PATH[-1])
@@ -381,6 +382,56 @@ class NarrowLayoutTest(unittest.TestCase):
                         self.assertGreater(m["free"], 0.3)  # 地圖還點得到
             finally:
                 browser.close()
+
+
+class ClearVersusSetTest(StateTest):
+    """清除指令在鎖外跑（最久 15 秒）。期間使用者又設了位置：清除比較晚送到手機的話，
+    剛設好的位置會被清掉，畫面卻還是「模擬中」"""
+
+    def setUp(self):
+        super().setUp()
+        app._tunnel.update(proc=FakeProc(), host="h", port="1", mounted=True)
+        app._sim.update(proc=None, err=None, path=None)
+        # 清除：先睡再留下記號（＝清除真的送到手機）；設定位置：一直掛著
+        self.done = self.tmp / "cleared"
+        code = ("import sys,time,pathlib\n"
+                "if 'clear' in sys.argv: time.sleep(1.5); pathlib.Path(%r).write_text('x')\n"
+                "else: time.sleep(30)" % str(self.done))
+        p = mock.patch.object(app, "PMD3", [sys.executable, "-c", code])
+        p.start()
+        self.addCleanup(p.stop)
+        self.addCleanup(app.stop_sim)
+
+    def during_clear(self, action):
+        out = []
+        t = threading.Thread(target=lambda: out.append(app.clear_location()))
+        t.start()
+        time.sleep(0.4)
+        res = action()
+        t.join(10)
+        time.sleep(1.5)
+        return out[0], res
+
+    def test_newer_position_is_not_wiped_by_the_older_clear(self):
+        for name, body in (("set", {"lat": 25.0, "lon": 121.5}), ("route", {"slat": 25, "slon": 121.5, "elat": 25.01, "elon": 121.5})):
+            with self.subTest(name), mock.patch.object(app, "route_coords", lambda s, e, m: [s, e]):
+                cleared, res = self.during_clear(lambda: self.post("/api/" + name, body))
+                self.assertTrue(res["ok"], res)
+                self.assertTrue(cleared.get("superseded"), cleared)
+                self.assertFalse(self.done.exists(), "較舊的清除在設定位置之後才送到手機")
+                self.assertTrue(app.status()["simulating"])
+
+    def test_stop_during_clear_lets_the_clear_finish(self):
+        self.during_clear(lambda: self.post("/api/stop", {}))
+        self.assertTrue(self.done.exists())
+
+    def test_position_requests_are_refused_while_closing(self):
+        """關程式時正在恢復真實位置：還在排隊的設定／路線不能再把手機拉回假位置"""
+        app._closing.set()
+        self.addCleanup(app._closing.clear)
+        self.assertFalse(app.set_location(25.0, 121.5)["ok"])
+        self.assertFalse(app.play_route([(25.0, 121.5), (25.01, 121.5)], 1.4)["ok"])
+        self.assertIsNone(app._sim["proc"])
 
 
 if __name__ == "__main__":

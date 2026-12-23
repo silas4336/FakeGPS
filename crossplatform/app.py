@@ -238,12 +238,15 @@ def child_env():
     return {**os.environ, "PYTHONIOENCODING": "utf-8"}
 
 
-def run(args, timeout=90):
+def run(args, timeout=90, on_start=None):
+    """on_start(proc)：子程序一開就呼叫，讓別的執行緒有機會中途收掉它"""
     proc = None
     try:
         proc = subprocess.Popen(pmd3(*args), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 text=True, encoding="utf-8", errors="replace", env=child_env())
         _attach_job(proc)
+        if on_start:
+            on_start(proc)
         out, err = proc.communicate(timeout=timeout)
         return proc.returncode, out, err
     except subprocess.TimeoutExpired:
@@ -707,6 +710,9 @@ def _start_tunnel():
     return {"ok": True, "rsd": f'{_tunnel["host"]} {_tunnel["port"]}'}
 
 
+CLOSING = "程式正在關閉，位置沒有送出"  # 關閉時正在恢復真實位置，不能再把手機拉回假位置
+
+
 def set_location(lat, lon):
     with _sim_lock:
         return _set_location(lat, lon)
@@ -715,6 +721,9 @@ def set_location(lat, lon):
 def _set_location(lat, lon):
     if not tunnel_ready():
         return {"ok": False, "error": "請先連線手機"}
+    if _closing.is_set():
+        return {"ok": False, "error": CLOSING}
+    _void_clear()
     stop_sim()
     proc = _spawn_sim(_device_cmds(_tunnel["host"], _tunnel["port"], lat=lat, lon=lon)["set"])
     time.sleep(1.0)
@@ -774,9 +783,12 @@ def play_route(coords, mps, gen=None, start=None):
 def _play_route(coords, mps):
     if not tunnel_ready():
         return {"ok": False, "error": "請先連線手機"}
+    if _closing.is_set():
+        return {"ok": False, "error": CLOSING}
     pts, total, truncated = gpx_points(coords, mps)
     gpx = make_gpx(coords, mps, pts=pts)
     # 先停掉舊 play 程序再原子寫入 route.gpx：Windows 上舊程序還開著檔時寫入可能被拒（F8）
+    _void_clear()
     stop_sim()
     _write_text_atomic(ROUTE_GPX, gpx)
     _spawn_sim(_device_cmds(_tunnel["host"], _tunnel["port"], gpx=ROUTE_GPX)["play"])
@@ -846,6 +858,17 @@ def _stop_sim():
     _sim.update(proc=None, err=None, started=None, duration=None, path=None, failed=None)
 
 
+_clear = {"proc": None, "void": 0}  # 正在跑的清除指令；void：新的設定／路線讓之前的清除作廢，加一
+
+
+def _void_clear():
+    """要送新位置了（呼叫者拿著 _sim_lock）：還在跑的清除先收掉。它比較晚送到手機的話，會把剛設好的位置清掉"""
+    _clear["void"] += 1
+    p = _clear["proc"]
+    if proc_alive(p):
+        _kill_tree(p)
+
+
 CLEAR_TIMEOUT = 15  # 秒；手機卡住時清除不該佔太久（原本用 run 預設 90 秒且鎖住 _sim_lock）
 
 
@@ -864,7 +887,14 @@ def _clear_location(gen=None):
         if tunnel_lost():  # 送不到手機；照樣跑會等 run() 逾時
             return {"ok": False, "error": "清除位置失敗，連線已中斷：請重新連線後再清除"}
         args = ["developer", "dvt", "simulate-location", "clear", "--rsd", tun["host"], str(tun["port"])]
-    rc, out, err = run(args, timeout=CLEAR_TIMEOUT)
+        void = _clear["void"]
+
+    def started(proc):
+        _clear["proc"] = proc
+        if _clear["void"] != void:  # 放掉鎖到子程序開起來之間，新位置已經送出
+            _kill_tree(proc)
+
+    rc, out, err = run(args, timeout=CLEAR_TIMEOUT, on_start=started)
     if gen is not None and _route["gen"] != gen:
         return {"ok": False, "superseded": True, "error": "清除期間有新的操作（設定位置、路線或停止），清除結果已過時"}
     if rc != 0:  # 原本不看結果一律回 ok，手機其實還停在假位置

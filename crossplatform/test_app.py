@@ -493,7 +493,7 @@ class ShutdownRestoreTest(unittest.TestCase):
         seen = []
         real = app.run
 
-        def spy(args, timeout=90):
+        def spy(args, timeout=90, on_start=None):
             seen.append(app.proc_alive(tunnel))  # 清除時 tunnel 必須還活著，不然送不出去
             return real(args, timeout)
 

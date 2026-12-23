@@ -273,7 +273,7 @@ class ClearLockTest(StateTest):
                 started, release = threading.Event(), threading.Event()
                 seen_timeout = []
 
-                def slow_run(args, timeout=90):
+                def slow_run(args, timeout=90, on_start=None):
                     seen_timeout.append(timeout)
                     started.set()
                     release.wait(5)
@@ -297,7 +297,7 @@ class ClearLockTest(StateTest):
     def test_clear_superseded_by_concurrent_operation(self):
         app._tunnel.update(proc=FakeProc(), host="fd00::1", port="51234", mounted=True)
 
-        def during_clear(args, timeout=90):
+        def during_clear(args, timeout=90, on_start=None):
             app.bump_route_gen()  # 模擬清除期間使用者又送了 /api/set 或 /api/route
             return 0, "", ""
 
