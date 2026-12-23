@@ -724,5 +724,14 @@ class ConnectStepTest(PageCase):
         self.assertEqual(r["steps"], ["done", "done", "done"])
 
 
+class SearchFailTest(PageCase):
+    def test_old_results_are_not_left_under_a_failed_search(self):
+        r = self.page("""
+  const box=document.querySelector('#results');els['#q'].value='台北101';reply=p=>p.startsWith('/api/search')?{ok:true,results:[]}:undefined;
+  await pg.doSearch();box.innerHTML='台北101 的結果';
+  els['#q'].value='高雄車站';reply=()=>({ok:false,error:'x'});await pg.doSearch();out.left=box.innerHTML;""")
+        self.assertEqual(r["left"], "")
+
+
 if __name__ == "__main__":
     unittest.main()

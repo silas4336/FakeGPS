@@ -193,7 +193,7 @@ $('#b-conn').onclick=async()=>{if(connecting)return;connecting=true;$('#b-conn')
   else{showStep(r.step,true);$('#err-msg').textContent=r.error||'失敗';$('#err-detail').textContent=r.detail||'（無輸出）';$('#err').hidden=false;toast('連線失敗',false);}
   refresh();};
 async function doSearch(){const q=$('#q').value.trim();const my=++lastReq,c=parsePair(q);if(q.length<2){$('#results').innerHTML='';return;}  // 貼座標或地圖網址：直接列出來，不拿去查地名
-  const r=c&&inRange(c)?{results:[{name:c[0].toFixed(6)+', '+c[1].toFixed(6),lat:c[0],lon:c[1]}]}:await apiOk('/api/search?q='+encodeURIComponent(q));if(my!==lastReq)return;if(r.ok===false){toast('搜尋失敗：'+r.error,false);return;}
+  const r=c&&inRange(c)?{results:[{name:c[0].toFixed(6)+', '+c[1].toFixed(6),lat:c[0],lon:c[1]}]}:await apiOk('/api/search?q='+encodeURIComponent(q));if(my!==lastReq)return;if(r.ok===false){$('#results').innerHTML='';toast('搜尋失敗：'+r.error,false);return;}
   $('#results').innerHTML='';(r.results||[]).forEach(it=>{const e=document.createElement('div');e.className='res';const n=document.createElement('div');n.textContent=it.name;e.append(n);
     if(it.label&&it.label!==it.name){const sm=document.createElement('small');sm.textContent=it.label;e.append(sm);}e.onclick=()=>pick(it.lat,it.lon,it.name);$('#results').appendChild(e);});}
 $('#q').addEventListener('input',()=>{clearTimeout(tmr);tmr=setTimeout(doSearch,350);});
