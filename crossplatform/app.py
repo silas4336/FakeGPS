@@ -312,6 +312,13 @@ def tunnel_ready():
     return bool(proc_alive(tun["proc"]) and tun["host"] and tun["mounted"])
 
 
+def tunnel_suspect():
+    """tunnel 程序還活著，但剛才的設定／清除／重新掛載失敗：手機睡著或換過 USB 埠時，程序不一定會自己結束。
+    原本提示「請重新連線」，連線鈕卻因為「已連線」按不下去，只能重開程式。記的是哪一支程序，換了新 tunnel 就不算"""
+    tun = dict(_tunnel)
+    return proc_alive(tun["proc"]) and tun.get("bad") is tun["proc"]
+
+
 def select_device(udid):
     tun = dict(_tunnel)
     if proc_alive(tun["proc"]) and tun["host"]:
@@ -629,6 +636,11 @@ def _start_tunnel():
         if _closing.is_set():
             return _fail("detect", "程式正在關閉，已取消連線")
         sgen = _shutdown_gen
+        stale = _tunnel["proc"] if tunnel_suspect() else None
+        if stale:
+            _tunnel.update(proc=None, host=None, port=None, mounted=False)
+    if stale:  # 送不到手機的舊 tunnel：收掉重建，不能沿用
+        _kill_tree(stale)
     if not (proc_alive(_tunnel["proc"]) and _tunnel["host"]):
         # 舊 tunnel 斷了（拔線、鎖定）：還掛著的模擬程序綁的是舊的 RSD 位址，已經送不到手機，
         # 不收掉的話畫面會一直顯示「模擬中」，下次 stop 也只是收一支早就沒用的程序。
@@ -644,6 +656,7 @@ def _start_tunnel():
         msg = hint_for(det_err, fallback) if det_err else fallback
         return _fail("detect", msg, det_err)
 
+    reused = _tunnel["proc"]
     if not (proc_alive(_tunnel["proc"]) and _tunnel["host"]):  # 偵測裝置期間才斷的也算：再收一次（沒在跑就什麼都不做）
         stop_sim()
         _tunnel["step"] = "tunnel"
@@ -704,6 +717,8 @@ def _start_tunnel():
         return _fail("mount", "程式正在關閉，已取消連線")
     if rc != 0:
         detail = (out + err).strip()
+        if _tunnel["proc"] is reused:  # 沿用舊 tunnel 重掛還是失敗：下次按連線就整條重建
+            _tunnel["bad"] = reused
         return _fail("mount", "tunnel 已建立，但掛載開發者映像（DDI）失敗：" + hint_for(
             detail, "確認開發者模式已開啟、手機已解鎖；可再按一次連線重試"), detail)
     _tunnel["step"], _tunnel["mounted"] = None, True
@@ -730,8 +745,10 @@ def _set_location(lat, lon):
     if proc.poll() is not None and proc.returncode != 0:
         detail = _sim_error()
         _stop_sim()  # 立刻關閉暫存錯誤檔並釋放 Job handle，不留已死的 proc 在 _sim 裡
+        _tunnel["bad"] = _tunnel["proc"]
         return {"ok": False, "error": "設定失敗，tunnel 可能已斷：" + hint_for(detail, "請重新連線"), "detail": detail}
     _last.update(lat=lat, lon=lon)
+    _tunnel["bad"] = None
     # 1 秒內沒報錯只代表指令已送出；無法從手機端回讀位置確認
     return {"ok": True, "confirmed": False}
 
@@ -798,6 +815,7 @@ def _play_route(coords, mps):
     # 中途停下取 path[負數] 會跳到終點附近，status 的已走秒數也會是負的（12/10 r5）
     _sim.update(started=time.monotonic(), duration=len(pts) - 1, path=pts)
     _last.update(lat=pts[-1][0], lon=pts[-1][1])
+    _tunnel["bad"] = None  # 新的一次重新算；真的送不到的話 _note_interrupted 會再記
     return {"ok": True, "path": pts, "distance_m": round(total), "duration_s": len(pts) - 1,
             "truncated": truncated}
 
@@ -824,8 +842,9 @@ def _note_interrupted():
             _sim.update(started=None, duration=None, path=None)
         if crashed and not _sim.get("failed"):
             detail = _sim_error()
+            _tunnel["bad"] = _tunnel["proc"]
             _sim["failed"] = {"code": p.returncode, "detail": detail,
-                              "hint": hint_for(detail, "位置可能沒有送到手機，請再試一次；還是不行就重新開啟程式再連線")}
+                              "hint": hint_for(detail, "位置可能沒有送到手機，請再試一次；還是不行就按「連線手機」重新連線")}
     finally:
         _sim_lock.release()
 
@@ -903,8 +922,11 @@ def _clear_location(gen=None):
         return {"ok": False, "superseded": True, "error": "清除期間有新的操作（設定位置、路線或停止），清除結果已過時"}
     if rc != 0:  # 原本不看結果一律回 ok，手機其實還停在假位置
         detail = (out + err).strip()
+        if _tunnel["proc"] is tun["proc"]:
+            _tunnel["bad"] = tun["proc"]
         return {"ok": False, "error": "清除位置失敗，tunnel 可能已斷：" + hint_for(detail, "請重新連線後再清除"),
                 "detail": detail}
+    _tunnel["bad"] = None
     return {"ok": True}
 
 
@@ -979,6 +1001,7 @@ def status():
         "devices": list(_dev["list"]),
         "tunnel_up": tunnel_up,
         "tunnel_lost": tunnel_lost(),
+        "tunnel_suspect": tunnel_suspect(),
         "simulating": bool(sim_alive),
         "sim_failed": sim.get("failed"),
         "step": tun["step"],

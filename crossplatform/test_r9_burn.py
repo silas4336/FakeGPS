@@ -529,5 +529,67 @@ class ConsoleEnterTest(unittest.TestCase):
                 self.assertEqual(r.stdout.split(), ["alive", "False", "True"], r.stderr)
 
 
+class DeadTunnelTest(StateTest):
+    """tunnel 程序還活著但已經送不到手機（手機睡著、換 USB 埠）：提示「請重新連線」，連線鈕卻按不下去，
+    就算按了也只是沿用同一條壞掉的 tunnel"""
+
+    def setUp(self):
+        super().setUp()
+        n = self.tmp / "tunnels"  # 第一條 tunnel 是壞的：set／clear／重新掛載都失敗；第二條正常
+        code = ("import sys,time,pathlib\n"
+                "a=sys.argv; n=pathlib.Path(%r); k=len(n.read_text()) if n.exists() else 0\n"
+                "if 'start-tunnel' in a: n.write_text('x'*(k+1)); print('fd00::1',k+1,flush=True); time.sleep(60)\n"
+                "bad=a[a.index('--rsd')+2]=='1'\n"
+                "if 'mounter' in a: sys.exit(bad and pathlib.Path(%r).exists())\n"
+                "if bad: sys.exit('connection lost')\n"
+                "if 'clear' not in a: time.sleep(60)" % (str(n), str(self.tmp / "nomount")))
+        for p in (mock.patch.object(app, "PMD3", [sys.executable, "-c", code]),
+                  mock.patch.object(app, "detect_devices", lambda: [{"udid": "U", "name": "x", "version": "18"}])):
+            p.start()
+            self.addCleanup(p.stop)
+        app._tunnel.update(proc=None, host=None, port=None, step=None, mounted=False)
+        self.addCleanup(app.shutdown)
+        self.assertTrue(app.start_tunnel()["ok"])
+        self.old = app._tunnel["proc"]
+
+    def reconnects(self):
+        suspect = app.status().get("tunnel_suspect")
+        app.start_tunnel()
+        self.assertFalse(app.proc_alive(self.old), "舊 tunnel 要收掉")
+        self.assertTrue(suspect)
+        self.assertFalse(app.status()["tunnel_suspect"])
+        self.assertTrue(app.set_location(25.0, 121.5)["ok"])
+        self.assertTrue(app.clear_location()["ok"])
+
+    def test_reconnect_after_set_fails(self):
+        self.assertFalse(app.status().get("tunnel_suspect"))
+        self.assertFalse(app.set_location(25.0, 121.5)["ok"])
+        self.reconnects()
+
+    def test_reconnect_after_clear_fails(self):
+        self.assertFalse(app.clear_location()["ok"])
+        self.reconnects()
+
+    def test_reconnect_after_route_dies(self):
+        self.assertTrue(app.play_route([(25.0, 121.5), (25.01, 121.5)], 1.4)["ok"])
+        app._sim["proc"].wait(10)
+        self.assertTrue(app.status()["sim_failed"])
+        self.reconnects()
+
+    def test_remount_failing_twice_rebuilds_the_tunnel(self):
+        (self.tmp / "nomount").touch()
+        self.assertEqual(app.start_tunnel()["step"], "mount")  # 沿用同一條，重掛失敗
+        self.reconnects()
+
+
+class DeadTunnelPageTest(PageCase):
+    def test_connect_button_can_be_pressed(self):
+        r = self.page("""
+  out.fine=els['#b-conn'].disabled;reply=p=>p==='/api/status'?{...ST,simulating:false,tunnel_suspect:true}:undefined;
+  await pg.refresh();out.bad=els['#b-conn'].disabled;out.hint=els['#hint'].textContent;""")
+        self.assertEqual((r["fine"], r["bad"]), (True, False))
+        self.assertIn("重新連線", r["hint"])
+
+
 if __name__ == "__main__":
     unittest.main()
