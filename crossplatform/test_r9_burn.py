@@ -30,8 +30,9 @@ const fetch=async(p,o)=>{const body=o&&o.body?JSON.parse(o.body):null;if(o&&o.me
 const tick=async()=>{for(let i=0;i<5;i++)await new Promise(r=>setImmediate(r));};
 const run=new Function('document','L','fetch','setInterval','setTimeout','clearTimeout','prompt','Option',
   src+';return {pick,nudge,refresh,sendNudge,doSearch,getPicked:()=>picked,running:()=>!!run};');
+const map0=any(),ticks=[];
 const route={ok:true,path:[[25,121.5],[25.1,121.6]],distance_m:1000,duration_s:1000,truncated:false};
-(async()=>{const out={},pg=run(document,any(),fetch,()=>0,()=>0,()=>0,()=>'家',any());await tick();
+(async()=>{const out={},pg=run(document,map0,fetch,f=>ticks.push(f),()=>0,()=>0,()=>'家',any());await tick();
 """
 PAGE_END = r"""
 console.log(JSON.stringify(out));process.exit(0);})().catch(e=>{console.error(e);process.exit(1);});
@@ -258,6 +259,39 @@ class RouteInterruptedPageTest(PageCase):
                 self.assertEqual((r["before"], r["after"]), (True, False))
                 self.assertIn(words[0], r["meta"])
                 self.assertIn(words[1], r["hint"])
+
+
+class ClampAndWindowTest(PageCase):
+    """之前修過但沒有測試蓋到的兩處：網頁路線進度的負索引、背景小工具不跳黑視窗"""
+
+    def test_clock_moved_back_during_route(self):
+        """路線播放中系統時間往回調：經過秒數變負的，path[-1] 是 undefined，Leaflet 每秒丟一次例外"""
+        r = self.page("""
+  const moves=[],now=Date.now;map0.circleMarker=()=>({addTo(){return this;},remove(){},setLatLng:p=>moves.push(p??null)});
+  pg.pick(25.1,121.6,'終點');reply=p=>p==='/api/route'?route:p==='/api/status'?{...ST,route_duration:1000}:undefined;
+  ticks.length=0;await els['#b-go'].onclick();await tick();
+  for(const ms of [-3600e3,0,5e6]){const t=now();Date.now=()=>t+ms;ticks[0]();}
+  Date.now=now;out.moves=moves;out.bar=els['#route-bar'].style.width;""")
+        self.assertEqual(r["moves"], [[25, 121.5], [25, 121.5], [25.1, 121.6]])
+
+    def test_helper_processes_do_not_open_a_console_window(self):
+        """搜尋、查路線用的 curl 和收程序用的 taskkill：少了 CREATE_NO_WINDOW，打包版每次都閃一個黑視窗"""
+        flag, seen = 0x08000000, []
+
+        def fake_run(cmd, **kw):
+            seen.append((Path(cmd[0]).stem, kw.get("creationflags")))
+            return subprocess.CompletedProcess(cmd, 0, "{}", "")
+
+        class Proc(FakeProc):
+            pid = 4321
+
+        with mock.patch.object(app.subprocess, "CREATE_NO_WINDOW", flag, create=True), \
+                mock.patch.object(app.subprocess, "run", fake_run), \
+                mock.patch.object(app.shutil, "which", lambda n: f"/bin/{n}"), \
+                mock.patch.object(app, "IS_WIN", True), mock.patch.object(app, "_POPEN_CLS", Proc):
+            app._curl_json("http://127.0.0.1/x")
+            app._kill_tree(Proc())
+        self.assertEqual(seen, [("curl", flag), ("taskkill", flag)])
 
 
 if __name__ == "__main__":
