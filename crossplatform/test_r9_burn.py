@@ -591,5 +591,29 @@ class DeadTunnelPageTest(PageCase):
         self.assertIn("重新連線", r["hint"])
 
 
+class ReloadDuringRouteTest(PageCase):
+    """路線走到一半重新整理網頁（或開第二個分頁）：手機還在走，畫面卻沒有「停止」可按，按搖桿還會把路線打斷"""
+
+    def test_page_takes_over_the_running_route(self):
+        r = self.page("""
+  let now=1e12;Date.now=()=>now;const playing={...ST,route_duration:1000,route_elapsed:250};
+  els['#b-stop'].hidden=true;reply=p=>p==='/api/status'?playing:undefined;await pg.refresh();
+  out.running=pg.running();out.hidden=els['#b-stop'].hidden;out.bar=els['#route-bar'].style.width;
+  pg.pick(25,121.5,'家');pg.nudge(1,0);await tick();out.sent=sent.length;
+  now+=250e3;ticks.at(-1)();out.later=els['#route-bar'].style.width;
+  await els['#b-stop'].onclick();out.stopped=[pg.running(),els['#b-stop'].hidden];""")
+        self.assertEqual(r, {"running": True, "hidden": False, "bar": "25%", "sent": 0, "later": "50%",
+                             "stopped": [False, True]})
+
+    def test_finished_or_just_stopped_route_is_not_taken_over(self):
+        r = self.page("""
+  const playing={...ST,route_duration:1000,route_elapsed:250};
+  reply=p=>p==='/api/status'?{...playing,route_elapsed:1000}:undefined;await pg.refresh();out.finished=pg.running();
+  reply=p=>p==='/api/status'?'wait':undefined;const old=pg.refresh();await tick();   // 按清除之前問的狀態，比較晚回來
+  reply=p=>p==='/api/status'?{...ST,simulating:false}:undefined;await els['#b-clear'].onclick();await tick();
+  pend[0].res(playing);await old;out.cleared=pg.running();""")
+        self.assertEqual(r, {"finished": False, "cleared": False})
+
+
 if __name__ == "__main__":
     unittest.main()
