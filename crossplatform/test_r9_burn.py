@@ -343,5 +343,45 @@ class RerouteWhileMovingTest(StateTest):
         self.assertEqual(path[0], (25.04, 121.5))
 
 
+try:
+    from playwright.sync_api import sync_playwright
+except ImportError:
+    sync_playwright = None
+
+
+@unittest.skipUnless(sync_playwright, "需要 playwright 才能量版面（不列入 requirements.txt）")
+class NarrowLayoutTest(unittest.TestCase):
+    """視窗縮到手機寬度（390px）：方向鍵疊在面板上，擋住「開始移動」「清除」這些按鈕，地圖也幾乎點不到"""
+    JS = """()=>{const R=s=>document.querySelector(s).getBoundingClientRect(),p=R('#panel'),d=R('#pad'),W=innerWidth,H=innerHeight;
+  document.querySelectorAll('[hidden]').forEach(e=>{if(e.id!=='dev-sel')e.hidden=false;});document.querySelector('#err-detail').textContent='x'.repeat(400);
+  document.querySelector('#t-dev').textContent='手機：'+'W'.repeat(60);
+  let free=0,n=0;for(let x=5;x<W;x+=10)for(let y=5;y<H;y+=10){n++;if(document.elementFromPoint(x,y)?.id==='map')free++;}
+  const covered=[...document.querySelectorAll('#panel button,#panel input')].filter(e=>{e.scrollIntoView({block:'nearest'});const r=e.getBoundingClientRect(),
+    t=document.elementFromPoint((r.left+r.right)/2,(r.top+r.bottom)/2);return !e.contains(t);}).map(e=>e.id||e.textContent);
+  return {overlap:p.left<d.right&&d.left<p.right&&p.top<d.bottom&&d.top<p.bottom,covered,free:free/n,
+    inside:[p,d].every(r=>r.left>=0&&r.top>=0&&r.right<=W&&r.bottom<=H),hscroll:document.querySelector('#panel').scrollWidth>document.querySelector('#panel').clientWidth};}"""
+
+    def test_nothing_is_covered(self):
+        html = (HERE / "index.html").read_text(encoding="utf-8")
+        html = html[:html.rindex("<script>")]  # 只量版面，不跑程式、不連網
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(headless=True)
+            try:
+                for w, h in ((390, 844), (390, 600), (320, 568), (1280, 800)):
+                    page = browser.new_page(viewport={"width": w, "height": h})
+                    page.route("**/*", lambda r: r.abort())
+                    page.set_content(html, wait_until="domcontentloaded")
+                    m = page.evaluate(self.JS)
+                    page.close()
+                    with self.subTest(f"{w}x{h}"):
+                        self.assertFalse(m["overlap"], m)
+                        self.assertEqual(m["covered"], [])
+                        self.assertTrue(m["inside"], m)
+                        self.assertFalse(m["hscroll"], m)
+                        self.assertGreater(m["free"], 0.3)  # 地圖還點得到
+            finally:
+                browser.close()
+
+
 if __name__ == "__main__":
     unittest.main()

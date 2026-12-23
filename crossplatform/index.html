@@ -46,6 +46,12 @@
   #pad div{display:flex;gap:6px} #pad button{width:42px;height:38px;padding:0} #pad label{font-size:11px;color:var(--dim)}
   #pad input{width:48px;padding:3px 5px;font-size:12px} #dev-sel{width:100%;margin:4px 0;padding:6px;border-radius:8px;background:#0d0f14;color:var(--txt);border:1px solid var(--line)}
   #toast.show{opacity:1} .muted{color:var(--dim);font-size:11.5px;margin-top:6px}
+  #t-dev{min-width:0;overflow-wrap:anywhere}
+  /* 窄視窗：地圖在上、面板在下，方向鍵放地圖右上（圖層鈕下面），不互相遮住 */
+  @media (max-width:640px){
+    #map{bottom:50vh} #panel{top:auto;left:0;right:0;bottom:0;width:auto;height:50vh;max-height:none;border-radius:18px 18px 0 0}
+    #pad{top:62px;right:10px;bottom:auto}
+  }
 </style>
 </head>
 <body>
