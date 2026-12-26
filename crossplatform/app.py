@@ -446,6 +446,14 @@ def _great_circle(a, b, f):
     return degrees(atan2(z, hypot(x, y))), degrees(atan2(y, x))
 
 
+def _reach_ends(coords, start, end):
+    """路線服務會把起點、終點移到最近的馬路上（在海邊、山裡、校園內可能差幾百公尺到幾十公里）：
+    把真正的起終點接回去。不接的話手機一開始就瞬移到馬路上，走完停在離終點一段距離的地方卻說「已抵達終點」"""
+    head = [tuple(start)] if _dist(start, coords[0]) > 1 else []
+    tail = [tuple(end)] if _dist(coords[-1], end) > 1 else []
+    return [*head, *coords, *tail]
+
+
 def _join_route(coords, start, now):
     """查路線的期間手機又從 start 走到 now：讓新路線從 now 接上，不要瞬間跳回 start。
     只在新路線開頭（離起點不超過已走距離的 2 倍）找最近的點接：後段可能又繞回附近，從那裡接會漏掉整圈"""
@@ -1373,7 +1381,7 @@ class H(BaseHTTPRequestHandler):
                 coords = route_coords(start, coord(b, "elat", "elon"), mode)
                 fallback = getattr(coords, "fallback", None)
                 mps = {"walk": 1.4, "bike": 5.5, "drive": 13.9}[mode]
-                res = play_route(coords, mps, gen, start=None if chosen else start)
+                res = play_route(_reach_ends(coords, start, end), mps, gen, start=None if chosen else start)
                 if res.get("ok") and fallback:
                     res = {**res, "fallback": fallback}
                 return self._send(200, res)

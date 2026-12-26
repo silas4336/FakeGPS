@@ -194,5 +194,22 @@ class DateLineDrawTest(PageCase):
         self.assertEqual(r, {"lines": [[179.9, 180, 180.1], [-179.9, -180, -180.1]], "ends": [180.1, -180.1]})
 
 
+class SnappedRouteTest(StateTest):
+    def test_route_starts_and_ends_at_the_real_points(self):
+        """路線服務把起終點移到最近的馬路：手機一開始就瞬移 550 公尺，走完停在離終點 550 公尺處卻說抵達"""
+        app._tunnel.update(proc=FakeProc(), host="h", port="1", mounted=True)
+        self.addCleanup(app.stop_sim)
+        road = {"routes": [{"geometry": {"coordinates": [[121.5, 25.005], [121.51, 25.005]]}}]}
+        for chosen in (True, False):
+            with self.subTest(chosen=chosen), mock.patch.object(app, "_curl_json", return_value=road):
+                app.stop_sim()
+                app._last.update(lat=25.0, lon=121.5)
+                r = self.post("/api/route", {"elat": 25.01, "elon": 121.51, "mode": "drive", **({"slat": 25.0, "slon": 121.5} if chosen else {})})
+                self.assertTrue(r["ok"], r)
+                self.assertEqual((r["path"][0], r["path"][-1]), ((25.0, 121.5), (25.01, 121.51)))
+                self.assertLess(max(app._dist(a, b) for a, b in zip(r["path"], r["path"][1:])), 14)
+                self.assertNotIn("fallback", r)
+
+
 if __name__ == "__main__":
     unittest.main()
