@@ -232,7 +232,10 @@ function loadSettings(){api('/api/settings').then(s=>{if(s&&typeof s.restore_on_
 loadSettings();
 $('#restore-exit').onchange=async e=>{const v=e.target.checked,r=await apiOk('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({restore_on_exit:v})});if(!r.ok){e.target.checked=!v;}toast(r.ok?(v?'關閉程式時會恢復真實位置':'關閉程式後保留模擬位置'):(r.error||'設定失敗'),r.ok);};
 $('#b-clear').onclick=async()=>{newOp();simOn=false;seen=asked+1;const r=await api('/api/clear',{method:'POST'}).catch(()=>({ok:false,error:'連不到 FakeGPS 程式'}));toast(r.ok?'已清除，恢復真實 GPS':(r.error||'清除失敗'),r.ok);refresh();};
-$('#b-star').onclick=async()=>{const p=typed('請先選一個地點');if(!p)return;const name=prompt('書籤名稱：',pickedLabel||'');if(!name)return;
+$('#b-star').onclick=async()=>{const p=typed('請先選一個地點');if(!p)return;const name=(prompt('書籤名稱：',pickedLabel||'')||'').trim();if(!name)return;
+  // 同名書籤會被換掉。地圖上點的位置預設名稱都是「地圖選點」，連存兩個時第一個就默默不見了：位置不同先問
+  const old=((await apiOk('/api/bookmarks')).bookmarks||[]).find(b=>b.name===name);
+  if(old&&(Math.abs(old.lat-p[0])>1e-6||Math.abs(old.lon-p[1])>1e-6)&&!confirm('已經有叫「'+name+'」的書籤，要換成現在這個位置嗎？（按取消可以改用別的名稱）'))return;
   const r=await apiOk('/api/bookmarks/add',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,lat:p[0],lon:p[1]})});toast(r.ok?('已加書籤：'+name):('書籤沒存成：'+(r.error||'')),r.ok);loadBM();};
 document.querySelectorAll('#speed button').forEach(b=>b.onclick=()=>{speed=b.dataset.m;document.querySelectorAll('#speed button').forEach(x=>x.classList.toggle('sel',x===b));});
 $('#b-start').onclick=()=>{if(!typed('先在地圖選一個點'))return;routeStart=picked.slice();if(startMarker)startMarker.setLatLng(routeStart);else startMarker=L.marker(routeStart,{opacity:.7}).addTo(map);$('#s-start').textContent=pickedLabel||'選取點';toast('起點已設');};

@@ -228,5 +228,15 @@ class RejectedRouteTest(StateTest):
                 self.assertTrue(r["ok"], r)
 
 
+class BookmarkOverwriteTest(PageCase):
+    def test_asks_before_replacing_a_bookmark_at_another_place(self):
+        """地圖點的位置預設名稱都是「地圖選點」：連存兩個，第一個默默不見"""
+        r = self.page("""
+  let asks=0,yes=false;globalThis.confirm=()=>{asks++;return yes;};out.r=[];
+  reply=p=>p==='/api/bookmarks'?{bookmarks:[{name:'家',lat:25,lon:121.5}],recents:[]}:undefined;
+  for(const [lat,ok] of [[26,false],[26,true],[25,false]]){asks=0;yes=ok;sent.length=0;pg.pick(lat,121.5,'家');await els['#b-star'].onclick();out.r.push([asks,sent.length]);}""")
+        self.assertEqual(r["r"], [[1, 0], [1, 1], [0, 1]])
+
+
 if __name__ == "__main__":
     unittest.main()
