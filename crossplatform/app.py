@@ -1372,8 +1372,19 @@ class H(BaseHTTPRequestHandler):
         return self._send(404, {"error": "not found"})
 
 
+class Server(ThreadingHTTPServer):
+    # Windows 的 SO_REUSEADDR 允許兩個程式同時聽同一個 port：FakeGPS 開兩次都會「成功」，請求隨機落到其中一個，
+    # 畫面一下已連線一下未連線。Windows 不設也能在關掉後馬上重開；其他系統要設（TIME_WAIT）
+    allow_reuse_address = not IS_WIN
+
+
 def main():
-    srv = ThreadingHTTPServer(("127.0.0.1", PORT), H)
+    try:
+        srv = Server(("127.0.0.1", PORT), H)
+    except OSError as e:
+        print(f"FakeGPS 沒有啟動：127.0.0.1:{PORT} 已經被佔用（{e}）。\n"
+              f"可能已經開著一個 FakeGPS：請用 http://127.0.0.1:{PORT}/，或先關掉那個視窗再開。")
+        return 1
     url = f"http://127.0.0.1:{PORT}/"
     print(f"FakeGPS 伺服器: {url}  (OS: {platform.system()})")
     try:
@@ -1387,7 +1398,8 @@ def main():
     finally:
         shutdown(final=True)
         srv.server_close()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
