@@ -163,14 +163,14 @@ async function refresh(){const run0=run,at=run?run.elapsed():0,op0=routeReq,my=+
   lastPos=s.last?[s.last.lat,s.last.lon]:null;if(!routeStart)$('#s-start').textContent=lastPos?'最近設定的位置':'尚未設定（先設定一次位置）';
   // 只看路線開始之後才問的狀態：路線開始前送出、晚回來的那次會說「沒在模擬」，不能把剛開始的路線收掉。
   // route_duration 是空的＝模擬還在，但已經換成固定位置（按了設定、別的分頁改的）
-  if(run&&run===run0&&(!s.simulating||s.route_duration==null))endRun(lost?'連線中斷，已停止':failed?'模擬中斷，已停止':run.down?'FakeGPS 程式中斷過，路線已停止':run.elapsed()>=run.dur?'已抵達終點':'已停止');
+  if(run&&run===run0&&(!s.simulating||s.route_duration==null))endRun(lost?'連線中斷，已停止':failed?'模擬中斷，已停止':run.down?'FakeGPS 程式中斷過，路線已停止':run.elapsed()>=run.dur?run.goal:'已停止');
   if(run&&run===run0){run.down=false;
     // 別的分頁改走另一條路線（長度不同或進度倒退）：換成伺服器那條；同一條但差太多（電腦睡眠過）：對時
     if(op0===routeReq&&s.route_elapsed!=null){
-      if(s.route_duration!==run.dur||s.route_elapsed<run.srv)startRun(s.route_duration,s.route_elapsed,null,'路線進行中');
+      if(s.route_duration!==run.dur||s.route_elapsed<run.srv)startRun(s.route_duration,s.route_elapsed,null,'路線進行中',s.route_truncated);
       else{run.srv=s.route_elapsed;if(run.srv<at-5||run.srv>run.elapsed()+5)run.sync(run.srv);}}}
   // 重新整理網頁或開第二個分頁：手機還在走路線，這頁卻不知道。照伺服器的進度接手，不然沒有「停止」可按，搖桿還會把路線打斷
-  if(!run&&!run0&&op0===routeReq&&simOn&&s.route_duration!=null&&s.route_elapsed<s.route_duration)startRun(s.route_duration,s.route_elapsed,null,'路線進行中');
+  if(!run&&!run0&&op0===routeReq&&simOn&&s.route_duration!=null&&s.route_elapsed<s.route_duration)startRun(s.route_duration,s.route_elapsed,null,'路線進行中',s.route_truncated);
   $('#b-conn').disabled=connecting||!s.device_connected||(s.tunnel_up&&!s.tunnel_suspect);  // 剛才送失敗：連線可能已經沒用了，讓使用者能重新連線
   $('#hint').textContent=lost?`⚠️ 連線中斷了（結束碼 ${lost.code}）：${lost.hint}`:failed?`⚠️ 模擬中斷了（結束碼 ${failed.code}）：${failed.hint}`:!s.device_connected?'⚠️ 插上 iPhone、解鎖、信任（Windows 需 Apple 裝置 app）':(s.tunnel_up&&s.tunnel_suspect?'⚠️ 剛才沒有送到手機：再試一次，或按上方重新連線':s.tunnel_up?'✓ 可以設定位置了':'按上方連線（需系統管理員）');
   $('#hint').title=lost||failed?((lost||failed).detail||'（無輸出）'):'';
@@ -237,21 +237,22 @@ $('#b-star').onclick=async()=>{const p=typed('請先選一個地點');if(!p)retu
 document.querySelectorAll('#speed button').forEach(b=>b.onclick=()=>{speed=b.dataset.m;document.querySelectorAll('#speed button').forEach(x=>x.classList.toggle('sel',x===b));});
 $('#b-start').onclick=()=>{if(!typed('先在地圖選一個點'))return;routeStart=picked.slice();if(startMarker)startMarker.setLatLng(routeStart);else startMarker=L.marker(routeStart,{opacity:.7}).addTo(map);$('#s-start').textContent=pickedLabel||'選取點';toast('起點已設');};
 const fmtDur=t=>t<60?t+' 秒':t<3600?Math.round(t/60)+' 分':(t/3600).toFixed(1)+' 小時';
-function endRun(msg){if(!run)return;clearInterval(run.tick);run=null;$('#b-stop').hidden=true;$('#route-meta').textContent+=' · '+msg;if(msg==='已抵達終點')$('#route-bar').style.width='100%';}  // 中途停下：進度條留在停下的地方
+const ARRIVED='已抵達終點',CUT='已走完能模擬的路段，停在半路（還沒到終點）';  // 路線超過點數上限會被截短
+function endRun(msg){if(!run)return;clearInterval(run.tick);run=null;$('#b-stop').hidden=true;$('#route-meta').textContent+=' · '+msg;if(msg===ARRIVED||msg===CUT)$('#route-bar').style.width='100%';}  // 中途停下：進度條留在停下的地方
 // path 是空的＝接手別處開始的路線：只知道進度，畫不出路線
-function startRun(dur,from,path,info){if(run)clearInterval(run.tick);if(routeLine)routeLine.remove();if(mover)mover.remove();routeLine=mover=null;
+function startRun(dur,from,path,info,cut){if(run)clearInterval(run.tick);if(routeLine)routeLine.remove();if(mover)mover.remove();routeLine=mover=null;
   if(path){routeLine=L.polyline(path,{color:'#ff9f0a',weight:4,opacity:.85}).addTo(map);map.fitBounds(routeLine.getBounds(),{padding:[40,40]});
     mover=L.circleMarker(path[0],{radius:7,color:'#fff',weight:2,fillColor:'#ff9f0a',fillOpacity:1}).addTo(map);}
   let t0=Date.now()-from*1000;const last=path?Math.min(dur,path.length-1):dur,show=e=>{$('#route-bar').style.width=(dur?e/dur*100:100)+'%';};
-  run={dur,srv:from,sync:e=>{t0=Date.now()-e*1000;},elapsed:()=>Math.max(0,Math.round((Date.now()-t0)/1000)),tick:setInterval(()=>{if(run.down)return;const e=Math.max(0,Math.min(run.elapsed(),last));
+  run={dur,srv:from,goal:cut?CUT:ARRIVED,sync:e=>{t0=Date.now()-e*1000;},elapsed:()=>Math.max(0,Math.round((Date.now()-t0)/1000)),tick:setInterval(()=>{if(run.down)return;const e=Math.max(0,Math.min(run.elapsed(),last));
     if(path)mover.setLatLng(path[e]);show(e);$('#route-meta').textContent=info+' · '+fmtDur(e)+' / '+fmtDur(dur);
-    if(e>=dur)endRun('已抵達終點');},1000)};
+    if(e>=dur)endRun(run.goal);},1000)};
   $('#route-meta').textContent=info;show(from);$('#route-run').hidden=false;$('#b-stop').hidden=false;}
 $('#b-go').onclick=async()=>{if(!typed('請先選一個終點'))return;const s=routeStart,my=newOp();
   const r=await api('/api/route',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({slat:s?s[0]:null,slon:s?s[1]:null,elat:picked[0],elon:picked[1],mode:speed})}).catch(()=>({ok:false,error:'連不到 FakeGPS 程式'}));
   if(my!==routeReq)return;  // 查路線期間又按了開始／停止／清除／設定：較舊的回應不能蓋掉畫面（伺服器也不會送出）
   if(!r.ok){toast('失敗：'+(r.error||''),false);return;}
-  startRun(r.duration_s,0,r.path,(r.distance_m/1000).toFixed(2)+' km · 預估 '+fmtDur(r.duration_s)+(r.fallback==='straight'?' · ⚠️ 路線服務無法連線，改走直線':'')+(r.truncated?' · ⚠️ 路線過長，只模擬前 '+fmtDur(r.duration_s):''));
+  startRun(r.duration_s,0,r.path,(r.distance_m/1000).toFixed(2)+' km · 預估 '+fmtDur(r.duration_s)+(r.fallback==='straight'?' · ⚠️ 路線服務無法連線，改走直線':'')+(r.truncated?' · ⚠️ 路線過長，只模擬前 '+fmtDur(r.duration_s):''),r.truncated);
   toast(r.fallback==='straight'?'⚠️ 路線服務失敗，已改走直線（'+speed+'）':'已送出路線（'+speed+'）');refresh();};
 $('#b-stop').onclick=async()=>{newOp();const r=await apiOk('/api/stop',{method:'POST'});if(r.ok){endRun('已停止');simOn=false;seen=asked+1;}  // 跟清除一樣：停止之前問的狀態不採用
   toast(r.ok?'已停止移動':('沒有停下來：'+(r.error||'')),r.ok);refresh();};

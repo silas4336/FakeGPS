@@ -137,5 +137,30 @@ class HonestStatePageTest(PageCase):
         self.assertEqual(r["b"], "未模擬")
 
 
+class TruncatedRouteTest(StateTest):
+    def test_status_says_the_route_was_cut_short(self):
+        app._tunnel.update(proc=FakeProc(), host="h", port="1", mounted=True)
+        self.addCleanup(app.stop_sim)
+        self.assertTrue(app.play_route([(25.0, 121.5), (26.0, 121.5)], 1.4)["truncated"])
+        self.assertTrue(app.status()["route_truncated"])
+        app.play_route([(25.0, 121.5), (25.001, 121.5)], 1.4)
+        self.assertFalse(app.status()["route_truncated"])
+
+
+class TruncatedRoutePageTest(PageCase):
+    def test_cut_route_does_not_claim_arrival(self):
+        """路線太長只模擬前 83 分鐘：手機停在半路，畫面卻說「已抵達終點」"""
+        for cut in (True, False):
+            for reload in (True, False):
+                with self.subTest(cut=cut, reload=reload):
+                    r = self.page("""
+  const cut=%s,reload=%s;let now=1e12;Date.now=()=>now;pg.pick(25.1,121.6,'終點');
+  reply=p=>p==='/api/route'?{...route,path:Array.from({length:1001},(_,i)=>[25+i/1e4,121.5]),truncated:cut}:p==='/api/status'?{...ST,route_duration:1000,route_elapsed:0,route_truncated:cut}:undefined;
+  if(reload)await pg.refresh();else await els['#b-go'].onclick();await tick();now+=1001e3;ticks.at(-1)();
+  out.meta=els['#route-meta'].textContent;out.running=pg.running();out.bar=els['#route-bar'].style.width;""" % (json.dumps(cut), json.dumps(reload)))
+                    self.assertEqual("已抵達終點" in r["meta"], not cut, r["meta"])
+                    self.assertEqual((r["running"], r["bar"]), (False, "100%"))
+
+
 if __name__ == "__main__":
     unittest.main()

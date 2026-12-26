@@ -821,7 +821,7 @@ def _play_route(coords, mps):
     _spawn_sim(_device_cmds(_tunnel["host"], _tunnel["port"], gpx=ROUTE_GPX)["play"])
     # monotonic：系統校時（NTP、手動改時間）往回跳時，原本 time.time() 相減會變負數，
     # 中途停下取 path[負數] 會跳到終點附近，status 的已走秒數也會是負的（12/10 r5）
-    _sim.update(started=time.monotonic(), duration=len(pts) - 1, path=pts, unrestored=True)
+    _sim.update(started=time.monotonic(), duration=len(pts) - 1, path=pts, unrestored=True, truncated=truncated)
     _last.update(lat=pts[-1][0], lon=pts[-1][1])
     _tunnel["bad"] = None  # 新的一次重新算；真的送不到的話 _note_interrupted 會再記
     return {"ok": True, "path": pts, "distance_m": round(total), "duration_s": len(pts) - 1,
@@ -1023,6 +1023,7 @@ def status():
         "route_elapsed": (round(max(0.0, time.monotonic() - started))
                           if started is not None and sim_alive else None),
         "route_duration": sim["duration"] if sim_alive else None,
+        "route_truncated": bool(sim_alive and sim["duration"] is not None and sim.get("truncated")),
     }
 
 
