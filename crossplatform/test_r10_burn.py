@@ -107,6 +107,7 @@ class HonestStateTest(StateTest):
     def setUp(self):
         super().setUp()
         app._tunnel.update(proc=FakeProc(), host="h", port="1", mounted=True, tail=[], dev={"name": "x", "udid": "A"})
+        app._sim["unrestored"] = False  # 別的測試檔可能送過位置
         self.addCleanup(app.stop_sim)
 
     def test_only_a_successful_clear_counts_as_restored(self):
@@ -160,6 +161,37 @@ class TruncatedRoutePageTest(PageCase):
   out.meta=els['#route-meta'].textContent;out.running=pg.running();out.bar=els['#route-bar'].style.width;""" % (json.dumps(cut), json.dumps(reload)))
                     self.assertEqual("已抵達終點" in r["meta"], not cut, r["meta"])
                     self.assertEqual((r["running"], r["bar"]), (False, "100%"))
+
+
+class PolarSpeedTest(unittest.TestCase):
+    def test_straight_line_keeps_the_chosen_speed(self):
+        """直線備援直接內插經緯度：極區每秒走的距離是選的速度的 1.6–2.3 倍，北緯 60 度快 9%"""
+        for route in ([(89.9, 0), (89.9, 179)], [(90, 0), (89.9, 120)], [(-89.99, 10), (-89.98, -170)],
+                      [(60, 0), (60, 90)], [(60, 170), (61, -170)], [(25, 121), (26, 122)],
+                      [(0, 0), (0, 180)], [(89.9, 10), (-89.9, -170)], [(-30, 10), (30, -170)]):
+            with self.subTest(route):
+                pts, total, cut = app.gpx_points(route, 13.9)
+                steps = [app._dist(a, b) for a, b in zip(pts, pts[1:])]
+                self.assertLess(max(steps), 13.9 * 1.01)
+                self.assertGreater(min(steps[:-1]), 13.9 * 0.99)
+                self.assertTrue(all(abs(p[0]) <= 90 and abs(p[1]) <= 180 for p in pts))
+                if not cut:
+                    self.assertAlmostEqual(sum(steps), total, delta=1)
+
+
+class DateLineDrawTest(PageCase):
+    def test_route_across_the_date_line_is_drawn_the_short_way(self):
+        """179.9 → -179.9 只差 0.2 度，畫面上的路線卻橫越整張地圖，地圖也縮到最小"""
+        r = self.page("""
+  const L2=any();let line;const moves=[];L2.polyline=p=>{line=p;return any();};
+  L2.circleMarker=()=>{const o=any();o.addTo=()=>({setLatLng:p=>moves.push(p),remove(){}});return o;};
+  const p2=run(document,L2,fetch,f=>ticks.push(f),()=>0,()=>0,()=>'家',any());await tick();
+  let now=1e12;Date.now=()=>now;p2.pick(0,-179.9,'終點');
+  for(const path of [[[0,179.9],[0,-180],[0,-179.9]],[[0,-179.9],[0,180],[0,179.9]]]){
+    reply=p=>p==='/api/route'?{...route,path,duration_s:2}:p==='/api/status'?{...ST,route_duration:2,route_elapsed:0}:undefined;
+    await els['#b-go'].onclick();await tick();now+=2e3;ticks.at(-1)();
+    (out.lines??=[]).push(line.map(p=>+p[1].toFixed(6)));(out.ends??=[]).push(+moves.at(-1)[1].toFixed(6));}""")
+        self.assertEqual(r, {"lines": [[179.9, 180, 180.1], [-179.9, -180, -180.1]], "ends": [180.1, -180.1]})
 
 
 if __name__ == "__main__":

@@ -241,7 +241,8 @@ const ARRIVED='已抵達終點',CUT='已走完能模擬的路段，停在半路�
 function endRun(msg){if(!run)return;clearInterval(run.tick);run=null;$('#b-stop').hidden=true;$('#route-meta').textContent+=' · '+msg;if(msg===ARRIVED||msg===CUT)$('#route-bar').style.width='100%';}  // 中途停下：進度條留在停下的地方
 // path 是空的＝接手別處開始的路線：只知道進度，畫不出路線
 function startRun(dur,from,path,info,cut){if(run)clearInterval(run.tick);if(routeLine)routeLine.remove();if(mover)mover.remove();routeLine=mover=null;
-  if(path){routeLine=L.polyline(path,{color:'#ff9f0a',weight:4,opacity:.85}).addTo(map);map.fitBounds(routeLine.getBounds(),{padding:[40,40]});
+  if(path){let o=0;path=path.map((p,i)=>{const d=i?p[1]-path[i-1][1]:0;o+=d>180?-360:d<-180?360:0;return [p[0],p[1]+o];});  // 跨換日線：經度接著往下畫，不然線會橫越整張地圖
+    routeLine=L.polyline(path,{color:'#ff9f0a',weight:4,opacity:.85}).addTo(map);map.fitBounds(routeLine.getBounds(),{padding:[40,40]});
     mover=L.circleMarker(path[0],{radius:7,color:'#fff',weight:2,fillColor:'#ff9f0a',fillOpacity:1}).addTo(map);}
   let t0=Date.now()-from*1000;const last=path?Math.min(dur,path.length-1):dur,show=e=>{$('#route-bar').style.width=(dur?e/dur*100:100)+'%';};
   run={dur,srv:from,goal:cut?CUT:ARRIVED,sync:e=>{t0=Date.now()-e*1000;},elapsed:()=>Math.max(0,Math.round((Date.now()-t0)/1000)),tick:setInterval(()=>{if(run.down)return;const e=Math.max(0,Math.min(run.elapsed(),last));

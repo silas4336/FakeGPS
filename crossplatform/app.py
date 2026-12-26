@@ -27,7 +27,7 @@ import urllib.parse
 import weakref
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from math import asin, cos, radians, sin, sqrt
+from math import asin, atan2, cos, degrees, hypot, radians, sin, sqrt
 from pathlib import Path
 
 # ── frozen-exe 自我分派 ──
@@ -432,6 +432,20 @@ def _dist(a, b):
     return 2 * 6371000 * asin(min(1.0, sqrt(max(0.0, h))))
 
 
+def _great_circle(a, b, f):
+    """大圓上從 a 到 b 的 f（0–1）處。經緯度直接內插的話，走的路比 _dist 算的長：北緯 60 度快 9%，極區附近快一倍以上"""
+    (la1, lo1), (la2, lo2) = (map(radians, p) for p in (a, b))
+    d = _dist(a, b) / 6371000
+    if sin(d) < 1e-12:  # 同一點，或正好在地球兩端：大圓有無限多條，走經過北極的那條
+        up = a[0] + degrees(d) * f
+        return (up, a[1]) if up <= 90 else (180 - up, b[1])
+    p, q = sin((1-f)*d) / sin(d), sin(f*d) / sin(d)
+    x = p*cos(la1)*cos(lo1) + q*cos(la2)*cos(lo2)
+    y = p*cos(la1)*sin(lo1) + q*cos(la2)*sin(lo2)
+    z = p*sin(la1) + q*sin(la2)
+    return degrees(atan2(z, hypot(x, y))), degrees(atan2(y, x))
+
+
 def _join_route(coords, start, now):
     """查路線的期間手機又從 start 走到 now：讓新路線從 now 接上，不要瞬間跳回 start。
     只在新路線開頭（離起點不超過已走距離的 2 倍）找最近的點接：後段可能又繞回附近，從那裡接會漏掉整圈"""
@@ -482,6 +496,8 @@ def gpx_points(route, mps, interval=1.0):
             dlon -= 360
         elif dlon < -180:
             dlon += 360
+        if abs(dlon) > 1:  # 跨很多經度的長段（直線備援）走大圓，跟 _dist 量的是同一條；短段兩者差不到千分之一
+            return _great_circle(a, b, f)
         lon = a[1] + dlon * f
         if lon > 180:
             lon -= 360
