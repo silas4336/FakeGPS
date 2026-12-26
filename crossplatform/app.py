@@ -755,6 +755,7 @@ def _set_location(lat, lon):
         _tunnel["bad"] = _tunnel["proc"]
         return {"ok": False, "error": "設定失敗，tunnel 可能已斷：" + hint_for(detail, "請重新連線"), "detail": detail}
     _last.update(lat=lat, lon=lon)
+    _sim["unrestored"] = True
     _tunnel["bad"] = None
     # 1 秒內沒報錯只代表指令已送出；無法從手機端回讀位置確認
     return {"ok": True, "confirmed": False}
@@ -820,7 +821,7 @@ def _play_route(coords, mps):
     _spawn_sim(_device_cmds(_tunnel["host"], _tunnel["port"], gpx=ROUTE_GPX)["play"])
     # monotonic：系統校時（NTP、手動改時間）往回跳時，原本 time.time() 相減會變負數，
     # 中途停下取 path[負數] 會跳到終點附近，status 的已走秒數也會是負的（12/10 r5）
-    _sim.update(started=time.monotonic(), duration=len(pts) - 1, path=pts)
+    _sim.update(started=time.monotonic(), duration=len(pts) - 1, path=pts, unrestored=True)
     _last.update(lat=pts[-1][0], lon=pts[-1][1])
     _tunnel["bad"] = None  # 新的一次重新算；真的送不到的話 _note_interrupted 會再記
     return {"ok": True, "path": pts, "distance_m": round(total), "duration_s": len(pts) - 1,
@@ -925,6 +926,10 @@ def _clear_location(gen=None):
             _kill_tree(proc)
 
     rc, out, err = run(args, timeout=CLEAR_TIMEOUT, on_start=started)
+    if rc == 0:
+        with _sim_lock:
+            if _clear["void"] == void:  # 清除期間沒有再送新位置：手機確定回到真實位置了
+                _sim["unrestored"] = False
     if gen is not None and _route["gen"] != gen:
         return {"ok": False, "superseded": True, "error": "清除期間有新的操作（設定位置、路線或停止），清除結果已過時"}
     if rc != 0:  # 原本不看結果一律回 ok，手機其實還停在假位置
@@ -1010,6 +1015,8 @@ def status():
         "tunnel_lost": tunnel_lost(),
         "tunnel_suspect": tunnel_suspect(),
         "simulating": bool(sim_alive),
+        # 送過模擬位置、還沒成功清除：模擬程序不在了也不能說「未模擬」，手機可能還停在假位置
+        "maybe_simulated": bool(sim.get("unrestored")) and not sim_alive,
         "sim_failed": sim.get("failed"),
         "step": tun["step"],
         "last": last if last["lat"] is not None else None,

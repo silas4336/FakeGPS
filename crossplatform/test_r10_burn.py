@@ -101,5 +101,41 @@ class StaleSetPageTest(PageCase):
         self.assertEqual(r["toast"], "已清除")
 
 
+class HonestStateTest(StateTest):
+    """送過模擬位置、還沒成功清除時，不能說「未模擬」"""
+
+    def setUp(self):
+        super().setUp()
+        app._tunnel.update(proc=FakeProc(), host="h", port="1", mounted=True, tail=[], dev={"name": "x", "udid": "A"})
+        self.addCleanup(app.stop_sim)
+
+    def test_only_a_successful_clear_counts_as_restored(self):
+        self.assertFalse(app.status()["maybe_simulated"])
+        self.assertTrue(app.set_location(25.0, 121.5)["ok"])
+        self.assertFalse(app.status()["maybe_simulated"])  # 還在模擬：由 simulating 表示
+        with mock.patch.object(app, "run", return_value=(1, "", "x")):
+            self.assertFalse(app.clear_location()["ok"])
+        st = app.status()
+        self.assertEqual((st["simulating"], st["maybe_simulated"]), (False, True))
+        with mock.patch.object(app, "run", return_value=(0, "", "")):
+            self.assertTrue(app.clear_location()["ok"])
+        self.assertFalse(app.status()["maybe_simulated"])
+
+    def test_unplugged_then_cleared(self):
+        app.set_location(25.0, 121.5)
+        app._tunnel["proc"].returncode = 1  # 拔線
+        self.assertFalse(app.clear_location()["ok"])
+        self.assertTrue(app.status()["maybe_simulated"])
+
+
+class HonestStatePageTest(PageCase):
+    def test_failed_clear_is_not_shown_as_not_simulating(self):
+        r = self.page("""
+  reply=p=>p==='/api/status'?{...ST,simulating:false,maybe_simulated:true}:undefined;await pg.refresh();out.a=els['#t-sim'].textContent;
+  reply=p=>p==='/api/status'?{...ST,simulating:false,maybe_simulated:false}:undefined;await pg.refresh();out.b=els['#t-sim'].textContent;""")
+        self.assertIn("可能還停在模擬位置", r["a"])
+        self.assertEqual(r["b"], "未模擬")
+
+
 if __name__ == "__main__":
     unittest.main()

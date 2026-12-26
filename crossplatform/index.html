@@ -159,7 +159,7 @@ async function refresh(){const run0=run,at=run?run.elapsed():0,op0=routeReq,my=+
   simOn=s.simulating&&!lost;  // 線拔掉後模擬程序可能還掛著，但已經送不到手機：不算模擬中，搖桿也不送
   $('#d-tun').className='dot '+(s.tunnel_up?'on':'');$('#t-tun').textContent=s.tunnel_up?'已連線':'未連線';
   if(!connecting&&shown!==null&&shown!==!!s.tunnel_up)dropShown();  // 後來斷線了、或別處連上了：上次按連線的結果不能留著
-  $('#d-sim').className='dot '+(simOn?'on':'');$('#t-sim').textContent=simOn?'模擬中':s.simulating?'模擬已中斷（手機可能還停在模擬位置）':'未模擬';
+  $('#d-sim').className='dot '+(simOn?'on':'');$('#t-sim').textContent=simOn?'模擬中':s.simulating?'模擬已中斷（手機可能還停在模擬位置）':s.maybe_simulated?'模擬已停止（手機可能還停在模擬位置，按「清除」恢復）':'未模擬';
   lastPos=s.last?[s.last.lat,s.last.lon]:null;if(!routeStart)$('#s-start').textContent=lastPos?'最近設定的位置':'尚未設定（先設定一次位置）';
   // 只看路線開始之後才問的狀態：路線開始前送出、晚回來的那次會說「沒在模擬」，不能把剛開始的路線收掉。
   // route_duration 是空的＝模擬還在，但已經換成固定位置（按了設定、別的分頁改的）
