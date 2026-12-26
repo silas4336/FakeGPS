@@ -211,5 +211,22 @@ class SnappedRouteTest(StateTest):
                 self.assertNotIn("fallback", r)
 
 
+class RejectedRouteTest(StateTest):
+    def test_rejected_request_does_not_cancel_a_route_being_looked_up(self):
+        """別的分頁按了「開始移動」卻沒有起點（或座標不合法）：什麼都沒送，卻讓這條查到一半的路線作廢"""
+        app._tunnel.update(proc=FakeProc(), host="h", port="1", mounted=True)
+        self.addCleanup(app.stop_sim)
+        app._last.update(lat=None, lon=None)
+        for bad in ({"elat": 25.0, "elon": 121.5}, {"slat": 25.0, "slon": 121.5, "elat": 99, "elon": 0}):
+            def lookup(s, e, m):
+                self.assertFalse(self.post("/api/route", bad)["ok"])
+                return [s, e]
+            with self.subTest(bad), mock.patch.object(app, "route_coords", lookup):
+                app.stop_sim()
+                app._last.update(lat=None, lon=None)
+                r = self.post("/api/route", {"slat": 25.0, "slon": 121.5, "elat": 25.001, "elon": 121.5})
+                self.assertTrue(r["ok"], r)
+
+
 if __name__ == "__main__":
     unittest.main()

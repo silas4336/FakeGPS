@@ -1368,17 +1368,19 @@ class H(BaseHTTPRequestHandler):
                 stop_sim()
                 return self._send(200, {"ok": True})
             if u.path == "/api/route":
+                # 沒有起點或座標不合法的請求在拿號碼之前就擋掉：什麼都沒做，不能讓別的分頁查到一半的路線作廢
                 # 每條新路線自己拿一個號碼：連按兩次「開始移動」時，先送出但比較晚查完的舊路線
                 # 原本會蓋掉新路線（手機走舊路線、畫面卻畫新路線）（12/10 r7）
-                gen = bump_route_gen()
                 chosen = b.get("slat") is not None
                 start = coord(b, "slat", "slon") if chosen else current_pos()
                 if start[0] is None:
                     return self._send(200, {"ok": False, "error": "沒有起點：先設定一次位置，或用「設為起點」"})
+                end = coord(b, "elat", "elon")
                 mode = b.get("mode", "walk")
                 if not isinstance(mode, str) or mode not in ROUTERS:  # [] / {} 原本在 dict.get 丟 unhashable TypeError
                     mode = "walk"
-                coords = route_coords(start, coord(b, "elat", "elon"), mode)
+                gen = bump_route_gen()
+                coords = route_coords(start, end, mode)
                 fallback = getattr(coords, "fallback", None)
                 mps = {"walk": 1.4, "bike": 5.5, "drive": 13.9}[mode]
                 res = play_route(_reach_ends(coords, start, end), mps, gen, start=None if chosen else start)
