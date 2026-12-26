@@ -130,7 +130,7 @@ function toast(m,ok=true){const t=$('#toast');t.textContent=m;t.style.borderColo
 const api=(p,o)=>fetch(p,o).then(r=>r.json());
 const DOWN='連不到 FakeGPS 程式';  // 程式關掉時 fetch 會丟例外：按鈕類請求一律改回 {ok:false} 讓畫面提示，不留未接住的例外
 const apiOk=(p,o)=>api(p,o).catch(()=>({ok:false,error:DOWN}));
-let wasDown=false,connecting=false,shown=null;  // shown：畫面上那排步驟／紅框說的是連上（true）還是失敗（false）
+let wasDown=false,connecting=false,shown=null;  // shown：畫面上那排步驟／紅框說的是連上（true）、失敗（false）、還是連線途中程式不見了（'down'：程式恢復前留著，不然紅框一閃就沒了）
 // 地圖拖過換日線後，Leaflet 給的經度會超過 ±180：換算回來再送；地圖上的標記留在使用者點的那一份世界地圖
 const wrapLon=x=>x>=-180&&x<=180?x:((x+180)%360+360)%360-180;
 function pick(lat,lon,label){picked=[lat,wrapLon(lon)];pickedLabel=label||"";$('#lat').value=(+lat).toFixed(6);$('#lon').value=(+picked[1]).toFixed(6);
@@ -147,7 +147,7 @@ async function refresh(){const run0=run,at=run?run.elapsed():0,op0=routeReq,my=+
     $('#d-tun').className='dot off';$('#t-tun').textContent='連不到 FakeGPS 程式';
     simOn=false;$('#d-dev').className=$('#d-sim').className='dot ';$('#t-dev').textContent='手機狀態不明';$('#t-sim').textContent='模擬狀態不明';  // 舊狀態不能當真：搖桿也不送
     if(run&&run===run0&&!run.down){run.down=true;$('#route-meta').textContent+=' · 連不到程式，進度暫停';}  // 不然會自己走到「已抵達終點」
-    $('#hint').textContent='⚠️ 連不到 FakeGPS 程式：請確認視窗還開著，重開後這頁會自動恢復';$('#b-conn').disabled=true;wasDown=true;if(!connecting)dropShown();return;}
+    $('#hint').textContent='⚠️ 連不到 FakeGPS 程式：請確認視窗還開著，重開後這頁會自動恢復';$('#b-conn').disabled=true;wasDown=true;if(!connecting&&shown!=='down')dropShown();return;}
   if(my<seen)return;seen=my;
   if(!s||s.ok===false){$('#hint').textContent='⚠️ 伺服器內部錯誤：'+(s&&s.error||'請查看終端機輸出');return;}
   if(wasDown){wasDown=false;loadSettings();loadBM();}  // 斷線期間畫面可能跟伺服器不一致：恢復後以伺服器為準
@@ -192,7 +192,7 @@ function showStep(cur,bad){$('#steps').hidden=false;const i=STEPS.indexOf(cur);
 $('#b-conn').onclick=async()=>{if(connecting)return;connecting=true;$('#b-conn').disabled=true;$('#b-conn').textContent='連線中…';$('#err').hidden=true;showStep('detect');
   const poll=setInterval(async()=>{const s=await api('/api/status').catch(()=>({}));if(connecting&&s.step)showStep(s.step);},700);
   // 連線途中程式被關掉：原本按鈕永遠停在「連線中…」、輪詢也停不下來
-  const r=await api('/api/start',{method:'POST'}).catch(()=>({ok:false,step:'detect',error:'連不到 FakeGPS 程式'}));clearInterval(poll);connecting=false;shown=!!r.ok;seen=asked+1;$('#b-conn').textContent='🔌 連線手機';
+  const r=await api('/api/start',{method:'POST'}).catch(()=>({ok:false,down:true,step:'detect',error:'連不到 FakeGPS 程式'}));clearInterval(poll);connecting=false;shown=r.down?'down':!!r.ok;seen=asked+1;$('#b-conn').textContent='🔌 連線手機';
   if(r.ok){showStep(null);toast('tunnel 已建立');}
   else{showStep(r.step,true);$('#err-msg').textContent=r.error||'失敗';$('#err-detail').textContent=r.detail||'（無輸出）';$('#err').hidden=false;toast('連線失敗',false);}
   refresh();};
