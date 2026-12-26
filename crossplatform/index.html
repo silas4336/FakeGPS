@@ -181,7 +181,7 @@ async function loadBM(){let d;try{d=await api('/api/bookmarks');}catch(e){wasDow
   const mk=(arr,box,sec,del)=>{const b=$(box);if(!arr.length){$(sec).style.display='none';return;}$(sec).style.display='';b.innerHTML='';
     arr.forEach(it=>{const e=document.createElement('span');e.className='chip';const t=document.createElement('span');t.textContent='📍 '+(it.name||(it.lat.toFixed(3)+','+it.lon.toFixed(3)));e.append(t);
       if(del){const x=document.createElement('span');x.className='x';x.textContent='✕';e.append(x);}
-      e.querySelector('span').onclick=async()=>{pick(it.lat,it.lon,it.name);newOp();const r=await apiOk('/api/set',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({lat:it.lat,lon:it.lon,label:it.name})});if(r.ok)endRun('已改為固定位置');toast(r.ok?('已送出：'+it.name):('失敗：'+(r.error||'')),r.ok);refresh();loadBM();};
+      e.querySelector('span').onclick=async()=>{pick(it.lat,it.lon,it.name);newOp();const r=await apiOk('/api/set',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({lat:it.lat,lon:it.lon,label:it.name})});if(r.superseded)return;if(r.ok)endRun('已改為固定位置');toast(r.ok?('已送出：'+it.name):('失敗：'+(r.error||'')),r.ok);refresh();loadBM();};
       if(del)e.querySelector('.x').onclick=async(ev)=>{ev.stopPropagation();const r=await apiOk('/api/bookmarks/del',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:it.name})});if(!r.ok)toast('書籤沒刪掉：'+(r.error||''),false);loadBM();};
       b.appendChild(e);});};
   mk(bookmarks,'#bm','#bm-sec',true); mk(recents,'#rc','#rc-sec',false);}
@@ -227,7 +227,7 @@ function typed(empty){const a=String($('#lat').value).trim(),b=String($('#lon').
   if(Array.isArray(p)){if(!isPicked(a,b))pick(p[0],p[1],'');return p;}
   toast(p==='range'?'座標超出範圍':a||b?'看不懂這個座標，請用「緯度, 經度」（例如 25.0338, 121.5645）':empty,false);return null;}
 $('#b-set').onclick=async()=>{const p=typed('請先選地點或輸入座標');if(!p)return;newOp();
-  const r=await apiOk('/api/set',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({lat:p[0],lon:p[1],label:pickedLabel||(p[0]+','+p[1])})});if(r.ok)endRun('已改為固定位置');toast(r.ok?'已送出位置（請在手機地圖確認）':('失敗：'+(r.error||'')),r.ok);refresh();loadBM();};
+  const r=await apiOk('/api/set',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({lat:p[0],lon:p[1],label:pickedLabel||(p[0]+','+p[1])})});if(r.superseded)return;if(r.ok)endRun('已改為固定位置');toast(r.ok?'已送出位置（請在手機地圖確認）':('失敗：'+(r.error||'')),r.ok);refresh();loadBM();};
 function loadSettings(){api('/api/settings').then(s=>{if(s&&typeof s.restore_on_exit==='boolean')$('#restore-exit').checked=s.restore_on_exit;}).catch(()=>{wasDown=true;});}  // 讀不到：等 refresh 偵測恢復後重讀
 loadSettings();
 $('#restore-exit').onchange=async e=>{const v=e.target.checked,r=await apiOk('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({restore_on_exit:v})});if(!r.ok){e.target.checked=!v;}toast(r.ok?(v?'關閉程式時會恢復真實位置':'關閉程式後保留模擬位置'):(r.error||'設定失敗'),r.ok);};
@@ -266,7 +266,7 @@ $('#dev-sel').onchange=async e=>{const r=await apiOk('/api/select',{method:'POST
 async function sendNudge(p){if(nudgeBusy){nudgeNext=p;return;}nudgeBusy=true;
   // 連不到伺服器時 fetch 會丟例外：不接住的話 nudgeBusy 永遠是 true，搖桿到重新整理前都送不出去
   const r=await api('/api/set',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({lat:p[0],lon:p[1],nudge:true})}).catch(()=>({ok:false,error:'連不到 FakeGPS 程式'}));
-  if(!r.ok)toast('失敗：'+(r.error||''),false);nudgeBusy=false;if(nudgeNext){const n=nudgeNext;nudgeNext=null;sendNudge(n);}}
+  if(!r.ok&&!r.superseded)toast('失敗：'+(r.error||''),false);nudgeBusy=false;if(nudgeNext){const n=nudgeNext;nudgeNext=null;sendNudge(n);}}
 function nudge(dy,dx){if(!picked){toast('先選一個點',false);return;}if(!dy&&!dx){map.setView(picked,17);return;}
   const stepM=Math.min(50,Math.max(1,+$('#nudge-m').value||4)),d=stepM/111000;
   const lat=Math.max(-90,Math.min(90,picked[0]+dy*d)),cosLat=Math.max(Math.cos(lat*Math.PI/180),1e-4);

@@ -61,5 +61,45 @@ class CloseWindowTest(StateTest):
         self.assertEqual(self.calls()[-1][:4], ["developer", "dvt", "simulate-location", "clear"])
 
 
+class StaleSetTest(StateTest):
+    def setUp(self):
+        super().setUp()
+        app._tunnel.update(proc=FakeProc(), host="h", port="1", mounted=True)
+        self.addCleanup(app.stop_sim)
+
+    def queued_set_then(self, action):
+        """設定位置還在排隊（前一個操作佔著鎖）時又做了 action；回傳那次設定的結果"""
+        out = []
+        t = threading.Thread(target=lambda: out.append(self.post("/api/set", {"lat": 25.0, "lon": 121.5})))
+        with app._sim_lock:
+            before = app._route["gen"]
+            t.start()
+            while app._route["gen"] == before:
+                time.sleep(0.01)
+            action()
+        t.join(10)
+        return out[0]
+
+    def test_set_still_waiting_when_clear_is_pressed_is_not_sent(self):
+        for path in ("/api/clear", "/api/stop"):
+            with self.subTest(path):
+                r = self.queued_set_then(lambda: self.assertTrue(self.post(path, {})["ok"]))
+                self.assertFalse(app.status()["simulating"], "清除之後，排隊中的設定又把手機拉回假位置")
+                self.assertTrue(r.get("superseded"), r)
+        self.assertFalse(app.RECENTS.exists())
+
+    def test_last_of_several_clicks_wins(self):
+        r = self.queued_set_then(lambda: self.assertTrue(self.post("/api/set", {"lat": 24.0, "lon": 120.0})["ok"]))
+        self.assertEqual((app._last["lat"], r.get("superseded")), (24.0, True))
+
+
+class StaleSetPageTest(PageCase):
+    def test_skipped_set_is_not_shown_as_a_failure(self):
+        r = self.page("""
+  pg.pick(25,121.5,'家');reply=p=>p==='/api/set'?{ok:false,superseded:true,error:'x'}:undefined;await pg.refresh();
+  document.querySelector('#toast').textContent='已清除';await els['#b-set'].onclick();await tick();pg.nudge(1,0);await tick();out.toast=els['#toast'].textContent;""")
+        self.assertEqual(r["toast"], "已清除")
+
+
 if __name__ == "__main__":
     unittest.main()

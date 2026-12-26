@@ -731,8 +731,12 @@ def _start_tunnel():
 CLOSING = "程式正在關閉，位置沒有送出"  # 關閉時正在恢復真實位置，不能再把手機拉回假位置
 
 
-def set_location(lat, lon):
+def set_location(lat, lon, gen=None):
+    """gen：這次操作的號碼；排隊等鎖的期間又有新的操作（清除、停止、另一個位置）就不送。
+    鎖不照先後給：連點時最後送到手機的可能是較早按的那個，按了清除之後排隊中的設定還會把手機拉回假位置"""
     with _sim_lock:
+        if gen is not None and gen != _route["gen"]:
+            return {"ok": False, "superseded": True, "error": "這個位置還沒送出就有新的操作，已略過"}
         return _set_location(lat, lon)
 
 
@@ -1310,8 +1314,8 @@ class H(BaseHTTPRequestHandler):
                 return self._send(200, select_device(b.get("udid")))
             if u.path == "/api/set":
                 lat, lon = coord(b, "lat", "lon")
-                bump_route_gen()  # 查路線期間改設定位置：查完的路線不能再把手機拉走
-                r = set_location(lat, lon)
+                gen = bump_route_gen()  # 查路線期間改設定位置：查完的路線不能再把手機拉走
+                r = set_location(lat, lon, gen)
                 if r.get("ok") and not b.get("nudge"):  # 搖桿微調不灌爆「最近使用」
                     try:
                         with _store_lock:
