@@ -238,5 +238,16 @@ class BookmarkOverwriteTest(PageCase):
         self.assertEqual(r["r"], [[1, 0], [1, 1], [0, 1]])
 
 
+class TabReturnTest(PageCase):
+    def test_settings_and_bookmarks_are_read_again_when_the_tab_is_shown(self):
+        r = self.page("""
+  const on={},gets=[];document.addEventListener=(k,f)=>{on[k]=f;};
+  run(document,map0,(p,o)=>{gets.push(p);return fetch(p,o);},()=>0,()=>0,()=>0,()=>'家',any());await tick();
+  reply=p=>p==='/api/settings'?{restore_on_exit:false}:undefined;
+  gets.length=0;document.hidden=true;on.visibilitychange?.();await tick();out.hidden=gets.length;
+  document.hidden=false;on.visibilitychange?.();await tick();out.gets=gets.sort();out.restore=els['#restore-exit'].checked;""")
+        self.assertEqual(r, {"hidden": 0, "gets": ["/api/bookmarks", "/api/settings", "/api/status"], "restore": False})
+
+
 if __name__ == "__main__":
     unittest.main()
