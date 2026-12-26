@@ -68,6 +68,9 @@ _last = {"lat": None, "lon": None}  # 最近一次送出的位置，路線的預
 _sim_lock = threading.RLock()
 _store_lock = threading.Lock()  # 書籤／最近使用「讀 → 改 → 寫」不能交錯，不然會蓋掉別人剛存的
 NAME_MAX = 80
+# pymobiledevice3 子程序各自用隱藏的主控台：共用 FakeGPS 視窗的話，按 X 關視窗時 tunnel 會跟著先死，
+# 「關閉程式時恢復真實位置」就送不出去；只設 CREATE_NEW_PROCESS_GROUP 擋得住 Ctrl+C、擋不住關視窗
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 # ───────── shell & process tree ─────────
@@ -243,7 +246,7 @@ def run(args, timeout=90, on_start=None):
     proc = None
     try:
         proc = subprocess.Popen(pmd3(*args), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                text=True, encoding="utf-8", errors="replace", env=child_env())
+                                text=True, encoding="utf-8", errors="replace", env=child_env(), creationflags=NO_WINDOW)
         _attach_job(proc)
         if on_start:
             on_start(proc)
@@ -669,7 +672,7 @@ def _start_tunnel():
             # 「關閉時恢復真實位置」就送不出去，手機一直停在假位置（12/10 r6 實測）
             proc = subprocess.Popen(pmd3(*cmd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                     encoding="utf-8", errors="replace", env=child_env(),
-                                    creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+                                    creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | NO_WINDOW)
             _attach_job(proc)
             with _closing_lock:
                 if _is_aborted(sgen):
@@ -758,7 +761,7 @@ def _spawn_sim(cmd):
     try:
         # 自己的 stdin，一直開著不寫：pymobiledevice3 送完位置後等「按 Enter 結束」。原本共用主控台的 stdin，
         # 使用者在 FakeGPS 視窗按一下 Enter（或 stdin 是空的）模擬就默默結束，手機回到真實位置
-        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=err, env=child_env())
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=err, env=child_env(), creationflags=NO_WINDOW)
     except BaseException:
         err.close()
         raise
@@ -1378,6 +1381,20 @@ class Server(ThreadingHTTPServer):
     allow_reuse_address = not IS_WIN
 
 
+def _on_console_close(srv, done):
+    """Windows 按視窗右上角的 X（或登出、關機）不會變成 KeyboardInterrupt，程序直接被系統收掉，
+    「關閉程式時恢復真實位置」就沒送出去。這裡攔下來照正常流程關；系統最多等 5 秒左右。回傳處理函式（要留著參照）"""
+    def handler(event):
+        if event not in (2, 5, 6):  # CTRL_CLOSE／LOGOFF／SHUTDOWN；Ctrl+C 照舊走 KeyboardInterrupt
+            return False
+        srv.shutdown()  # serve_forever 回來後，main 的 finally 會恢復位置並收掉子程序
+        done.wait(20)  # 這個函式一返回，程序就被系統結束
+        return True
+    fn = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)(handler)
+    _k32.SetConsoleCtrlHandler(fn, True)
+    return fn
+
+
 def main():
     try:
         srv = Server(("127.0.0.1", PORT), H)
@@ -1385,6 +1402,8 @@ def main():
         print(f"FakeGPS 沒有啟動：127.0.0.1:{PORT} 已經被佔用（{e}）。\n"
               f"可能已經開著一個 FakeGPS：請用 http://127.0.0.1:{PORT}/，或先關掉那個視窗再開。")
         return 1
+    done = threading.Event()
+    keep = _on_console_close(srv, done) if IS_WIN else None
     url = f"http://127.0.0.1:{PORT}/"
     print(f"FakeGPS 伺服器: {url}  (OS: {platform.system()})")
     try:
@@ -1396,8 +1415,13 @@ def main():
     except KeyboardInterrupt:
         print("關閉中…")
     finally:
-        shutdown(final=True)
-        srv.server_close()
+        try:
+            shutdown(final=True)
+            srv.server_close()
+        finally:
+            done.set()
+            if keep:
+                _k32.SetConsoleCtrlHandler(keep, False)
     return 0
 
 

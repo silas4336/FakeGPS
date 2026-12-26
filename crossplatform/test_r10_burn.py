@@ -33,5 +33,33 @@ class SecondInstanceTest(unittest.TestCase):
         opened.assert_not_called()
 
 
+# 在自己的（隱藏）主控台裡跑 main()，連線、設位置後關掉主控台視窗（跟使用者按右上角的 X 一樣）
+CLOSE_CHILD = """
+import ctypes, sys, threading
+sys.path.insert(0, sys.argv[1])
+import app
+app.PORT, app.webbrowser.open = 0, lambda u: None
+def go():
+    app.start_tunnel(); app.set_location(25.0, 121.5)
+    k, u = ctypes.windll.kernel32, ctypes.windll.user32
+    k.GetConsoleWindow.restype = ctypes.c_void_p
+    u.PostMessageW(ctypes.c_void_p(k.GetConsoleWindow()), 0x10, 0, 0)
+threading.Thread(target=go, daemon=True).start()
+app.main()
+"""
+
+
+@unittest.skipUnless(sys.platform == "win32", "Windows 主控台的關閉行為")
+class CloseWindowTest(StateTest):
+    def test_closing_the_window_restores_real_location(self):
+        home = str(self.tmp)
+        si = subprocess.STARTUPINFO(dwFlags=subprocess.STARTF_USESHOWWINDOW, wShowWindow=0)
+        p = subprocess.Popen([sys.executable, "-c", CLOSE_CHILD, str(HERE)], startupinfo=si,
+                             env={**os.environ, "USERPROFILE": home, "HOME": home}, creationflags=subprocess.CREATE_NEW_CONSOLE)
+        self.addCleanup(p.kill)
+        p.wait(40)
+        self.assertEqual(self.calls()[-1][:4], ["developer", "dvt", "simulate-location", "clear"])
+
+
 if __name__ == "__main__":
     unittest.main()
