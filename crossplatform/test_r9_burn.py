@@ -757,7 +757,7 @@ class ShortcutKeyTest(PageCase):
     def test_browser_shortcuts_with_arrow_keys_do_not_move_the_phone(self):
         """Alt+← 是瀏覽器的上一頁（Mac 是 ⌘+←）：原本被攔下來，還把手機往西移"""
         r = self.page("""
-  let key;document.addEventListener=(t,f)=>{key=f;};document.activeElement={tagName:'BODY'};
+  let key;document.addEventListener=(t,f)=>{if(t==='keydown')key=f;};document.activeElement={tagName:'BODY'};
   const p2=run(document,map0,fetch,()=>0,()=>0,()=>0,()=>'家',any());await tick();p2.pick(25,121.5,'家');sent.length=0;
   let stopped=0;const press=async m=>{key({key:'ArrowLeft',preventDefault(){stopped++;},...m});await tick();};
   await press({altKey:true});await press({ctrlKey:true});await press({metaKey:true});out.mod=[sent.length,stopped];
