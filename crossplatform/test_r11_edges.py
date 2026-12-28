@@ -6,7 +6,7 @@ import unittest
 from unittest import mock
 
 import app
-from test_r6_edges import StateTest
+from test_r6_edges import FakeProc, StateTest
 from test_r9_burn import PageCase
 
 
@@ -75,6 +75,61 @@ class DetectReasonPageTest(PageCase):
         self.assertIn("找不到 pymobiledevice3", r["err"][0])
         self.assertEqual(r["err"][1:], ["Traceback", False])
         self.assertEqual(r["none"], [True, "", True])
+
+
+class RouteRequestTest(StateTest):
+    """按下「開始移動」之後、查路線服務之前就能知道不會成功的情況"""
+
+    def setUp(self):
+        super().setUp()
+        self.asked = []
+
+        def route_coords(s, e, m):
+            self.asked.append((tuple(s), tuple(e)))
+            return [tuple(s), tuple(e)]
+        for p in (mock.patch.object(app, "route_coords", route_coords),
+                  mock.patch.object(app, "_spawn_sim", lambda cmd: app._sim.update(proc=FakeProc()))):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def connect(self):
+        app._tunnel.update(proc=FakeProc(), host="fd00::1", port="1", mounted=True)
+
+    def test_not_connected_is_said_before_asking_the_route_service(self):
+        """原本先查路線（服務慢的話最久 30 秒，起終點也送出去了）才說「請先連線手機」"""
+        gen = app._route["gen"]
+        r = self.post("/api/route", {"slat": 25, "slon": 121.5, "elat": 25.1, "elon": 121.5})
+        self.assertFalse(r["ok"])
+        self.assertIn("請先連線手機", r["error"])
+        self.assertEqual(self.asked, [])
+        self.assertEqual(app._route["gen"], gen)  # 什麼都沒做，不讓別的操作作廢
+
+    def test_same_start_and_end(self):
+        """設定位置之後沒選別的終點就按開始移動：原本停掉模擬、走一條 0 公尺的路線，馬上說「已抵達終點」；
+        在離馬路遠的地方還會走去馬路再走回來"""
+        self.connect()
+        sim = FakeProc()
+        app._sim.update(proc=sim)
+        app._last.update(lat=25.0338, lon=121.5645)
+        for body in ({}, {"slat": 25.0338, "slon": 121.5645}, {"slat": 25.033801, "slon": 121.564501}):
+            with self.subTest(body):
+                r = self.post("/api/route", {**body, "elat": 25.0338, "elon": 121.5645})
+                self.assertFalse(r["ok"])
+                self.assertIn("同一個地方", r["error"])
+        self.assertEqual(self.asked, [])
+        self.assertIs(app._sim["proc"], sim)
+        self.assertIsNone(sim.poll())  # 正在模擬的位置沒有被停掉
+
+    def test_same_place_written_on_both_sides_of_the_date_line(self):
+        self.connect()
+        r = self.post("/api/route", {"slat": 0, "slon": 180, "elat": 0, "elon": -180})
+        self.assertIn("同一個地方", r["error"])
+
+    def test_a_few_metres_apart_is_still_a_route(self):
+        self.connect()
+        r = self.post("/api/route", {"slat": 25, "slon": 121.5, "elat": 25.00003, "elon": 121.5})
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["path"][-1], (25.00003, 121.5))
 
 
 if __name__ == "__main__":

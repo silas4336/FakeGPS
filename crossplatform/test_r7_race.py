@@ -79,7 +79,7 @@ class RouteRaceTest(StateTest):
             return [s, e]
 
         def go(i):
-            results[i] = self.post("/api/route", {"slat": 25.0, "slon": 121.5, "elat": 25.0, "elon": 121.5 + i / 1e5})
+            results[i] = self.post("/api/route", {"slat": 25.0, "slon": 121.499, "elat": 25.0, "elon": 121.5 + i / 1e5})
         started = [threading.Event() for _ in range(n)]
         threads = []
         with mock.patch.object(app, "route_coords", side_effect=lookup):

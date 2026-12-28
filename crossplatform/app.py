@@ -1393,6 +1393,10 @@ class H(BaseHTTPRequestHandler):
                 if start[0] is None:
                     return self._send(200, {"ok": False, "error": "沒有起點：先設定一次位置，或用「設為起點」"})
                 end = coord(b, "elat", "elon")
+                if _dist(start, end) < 1:  # 0 公尺的路線會停掉正在模擬的位置，馬上說「已抵達終點」；離馬路遠的地方還會走去馬路再折回來
+                    return self._send(200, {"ok": False, "error": "起點和終點是同一個地方：請先在地圖上選別的終點"})
+                if not tunnel_ready():  # 查路線最久要 30 秒，查完才說沒連線等於白等，起終點也白白送到外部服務
+                    return self._send(200, {"ok": False, "error": "請先連線手機"})
                 mode = b.get("mode", "walk")
                 if not isinstance(mode, str) or mode not in ROUTERS:  # [] / {} 原本在 dict.get 丟 unhashable TypeError
                     mode = "walk"
