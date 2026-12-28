@@ -551,5 +551,55 @@ class KeyboardTest(PageCase):
         self.assertEqual(r["now"], 0)
 
 
+class WhereIsThePhoneTest(StateTest):
+    """status 的 position：現在手機應該在哪裡。last 在路線一開始就是終點，不能拿來畫"""
+
+    def test_position_follows_the_route(self):
+        path = [(25 + i / 1000, 121.5) for i in range(11)]
+        app._tunnel.update(proc=FakeProc(), host="h", port="1", mounted=True)
+        app._last.update(lat=path[-1][0], lon=path[-1][1])
+        app._sim.update(proc=FakeProc(), started=time.monotonic() - 4.5, duration=10, path=path)
+        s = app.status()
+        self.assertEqual(s["position"], {"lat": path[4][0], "lon": 121.5})
+        self.assertEqual(s["last"]["lat"], path[-1][0])
+
+    def test_fixed_position_and_nothing_sent_yet(self):
+        self.assertIsNone(app.status()["position"])
+        app._last.update(lat=1.5, lon=2.5)
+        self.assertEqual(app.status()["position"], {"lat": 1.5, "lon": 2.5})
+
+
+class WhereIsThePhonePageTest(PageCase):
+    """重新整理或開第二個分頁：地圖停在台北 101，搖桿說「先選一個點」，看不出手機被放在哪裡"""
+
+    def test_reload_while_simulating_selects_the_current_position(self):
+        r = self.page("""
+  const at={lat:35.1,lon:139.2},go=async(st,lat='')=>{els['#lat'].value=lat;els['#lon'].value='';sent.length=0;
+    reply=p=>p==='/api/status'?{...ST,...st}:undefined;const p2=run(document,any(),fetch,()=>0,()=>0,()=>0,()=>'家',any());await tick();return p2;};
+  document.querySelector('#lat');document.querySelector('#lon');
+  let p=await go({position:at,last:at});out.sim=p.getPicked();p.nudge(1,0);await tick();out.nudged=sent.filter(x=>x.p==='/api/set').length;out.start=sent[0]&&Math.abs(sent[0].body.lat-35.1)<0.001;
+  p=await go({position:at,last:at},'25');out.typing=p.getPicked();
+  p=await go({position:at,last:at,simulating:false});out.off=p.getPicked();
+  p=await go({position:null});out.none=p.getPicked();
+  p=await go({position:at,last:at,route_duration:9,route_elapsed:9});out.arrived=p.getPicked();""")
+        self.assertEqual(r.pop("arrived"), [35.1, 139.2])  # 別的分頁開始的路線已經走完，停在終點
+        self.assertEqual(r, {"sim": [35.1, 139.2], "nudged": 1, "start": True, "typing": None, "off": None, "none": None})
+
+    def test_taken_over_route_shows_a_moving_dot(self):
+        r = self.page("""
+  const dots=[],m=any();m.circleMarker=ll=>{const o={at:ll,addTo:()=>o,setLatLng:p=>{o.at=p;return o;},remove(){o.gone=true;}};dots.push(o);return o;};
+  let i=0;reply=p=>p==='/api/status'?{...ST,route_duration:100,route_elapsed:10+i,position:{lat:25+i,lon:121.5}}:undefined;
+  const p2=run(document,m,fetch,()=>0,()=>0,()=>0,()=>'家',any());await tick();out.first=dots.map(d=>d.at);out.picked=p2.getPicked();
+  i=2;await p2.refresh();out.moved=dots.map(d=>d.at);""")
+        self.assertEqual(r, {"first": [[25, 121.5]], "picked": None, "moved": [[27, 121.5]]})
+
+    def test_route_started_here_keeps_its_own_smooth_dot(self):
+        r = self.page("""
+  const dots=[],m=any();m.circleMarker=ll=>{const o={n:0,addTo:()=>o,setLatLng(){o.n++;return o;},remove(){}};dots.push(o);return o;};
+  reply=p=>p==='/api/route'?route:p==='/api/status'?{...ST,route_duration:1000,route_elapsed:0,position:{lat:25,lon:121.5}}:undefined;
+  const p2=run(document,m,fetch,()=>0,()=>0,()=>0,()=>'家',any());p2.pick(25.1,121.6,'x');await els['#b-go'].onclick();await tick();await p2.refresh();out.r=dots.map(d=>d.n);""")
+        self.assertEqual(r["r"], [0])
+
+
 if __name__ == "__main__":
     unittest.main()

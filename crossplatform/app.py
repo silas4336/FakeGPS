@@ -1047,6 +1047,11 @@ def status():
     sim_alive = proc_alive(sim["proc"])
     started = sim["started"]
     last = dict(_last)
+    path = sim.get("path")
+    if path and sim_alive and started is not None:  # last 在路線一開始就是終點；網頁要畫的是現在走到哪
+        position = dict(zip(("lat", "lon"), path[route_index(started, len(path))]))
+    else:
+        position = last if last["lat"] is not None else None
     return {
         "os": platform.system(),
         "device_connected": bool(dev),
@@ -1063,6 +1068,7 @@ def status():
         "sim_failed": sim.get("failed"),
         "step": tun["step"],
         "last": last if last["lat"] is not None else None,
+        "position": position,
         "route_elapsed": (round(max(0.0, time.monotonic() - started))
                           if started is not None and sim_alive else None),
         "route_duration": sim["duration"] if sim_alive else None,
