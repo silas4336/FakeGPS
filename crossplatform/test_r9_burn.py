@@ -771,7 +771,7 @@ class ChipRecentsTest(PageCase):
         r = self.page("""
   let gets=0;reply=p=>{if(p==='/api/bookmarks'){gets++;return {bookmarks:[{name:'家',lat:1,lon:2}],recents:[]};}};
   document.createElement=()=>{const c={},e=any();e.querySelector=s=>c[s]??=any();made.push(e);return e;};
-  made.length=0;await pg.loadBM();gets=0;await made[0].querySelector('span').onclick();await tick();out.sent=sent.map(x=>x.p);out.gets=gets;""")
+  made.length=0;await pg.loadBM();gets=0;await made.find(e=>e.className==='nm').onclick();await tick();out.sent=sent.map(x=>x.p);out.gets=gets;""")
         self.assertEqual((r["sent"], r["gets"]), (["/api/set"], 1))
 
 

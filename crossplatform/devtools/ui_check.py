@@ -152,7 +152,7 @@ def main():
             page.wait_for_function("document.querySelectorAll('#bm .chip').length===3", timeout=10000)
             check(page.inner_text("#bm").count("📍") == 3, "書籤沒有 3 個")
             for n in EVIL:
-                check(page.locator("#bm .chip span", has_text=n).count() == 1, f"書籤名稱沒原樣顯示：{n}")
+                check(page.locator("#bm .chip .nm", has_text=n).count() == 1, f"書籤名稱沒原樣顯示：{n}")
             page.fill("#q", "evil")
             page.wait_for_function("document.querySelectorAll('#results > *').length===3", timeout=10000)
 

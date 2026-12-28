@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import select
 import shutil
 import socket
@@ -12,6 +13,7 @@ import sys
 import threading
 import time
 import unittest
+from html.parser import HTMLParser
 from pathlib import Path
 from unittest import mock
 
@@ -416,6 +418,137 @@ class RouteStartTest(PageCase):
   pg.pick(25.1,121.6,'B');out.fixed=await go();
   await els['#b-start-x'].onclick();await tick();out.hidden=els['#b-start-x'].hidden;out.text=els['#s-start'].textContent;out.back=await go();""")
         self.assertEqual(r, {"shown": False, "fixed": [25, 121.5], "hidden": True, "text": "最近設定的位置", "back": [None, None]})
+
+
+class Outline(HTMLParser):
+    """把 index.html 的靜態部分讀成元素清單：每個元素有標籤、屬性、裡面的文字、包著它的元素"""
+    VOID = {"meta", "link", "input", "br", "img"}
+
+    def __init__(self, html):
+        super().__init__()
+        self.all, self.open = [], []
+        self.feed(html[:html.rindex("<script>")])
+
+    def handle_starttag(self, tag, attrs):
+        e = {"tag": tag, "a": dict(attrs), "text": "", "in": list(self.open)}
+        self.all.append(e)
+        if tag not in self.VOID:
+            self.open.append(e)
+
+    def handle_endtag(self, tag):
+        while self.open and self.open.pop()["tag"] != tag:
+            pass
+
+    def handle_data(self, data):
+        for e in self.open:
+            e["text"] += data
+
+
+class AccessibleMarkupTest(unittest.TestCase):
+    """螢幕報讀和鍵盤使用者：每個控制項要有名字，狀態變化要念得出來，字要看得清楚"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.html = (Path(app.__file__).resolve().parent / "index.html").read_text(encoding="utf-8")
+        cls.els = Outline(cls.html).all
+        cls.id = {e["a"]["id"]: e for e in cls.els if "id" in e["a"]}
+
+    def test_ids_are_unique(self):
+        ids = [e["a"]["id"] for e in self.els if "id" in e["a"]]
+        self.assertEqual(sorted(ids), sorted(set(ids)))
+
+    def test_every_control_has_a_name(self):
+        """placeholder 一打字就不見，不算名字；只有「⭐」「▲」的按鈕，念出來聽不懂"""
+        labelled = {e["a"].get("for") for e in self.els if e["tag"] == "label"}
+        for e in self.els:
+            if e["tag"] not in ("button", "input", "select"):
+                continue
+            with self.subTest(e["a"]):
+                words = re.sub(r"[^\w]", "", e["text"]) if e["tag"] == "button" else ""
+                wrapped = any(p["tag"] == "label" and p["text"].strip() for p in e["in"])
+                self.assertTrue(e["a"].get("aria-label") or words or wrapped or e["a"].get("id") in labelled)
+
+    def test_messages_are_announced(self):
+        for i, role in (("toast", "status"), ("hint", "status"), ("err", "alert"), ("bm-warn", "status")):
+            with self.subTest(i):
+                self.assertEqual(self.id[i]["a"].get("role"), role)
+        bar = self.id["route-prog"]["a"]
+        self.assertEqual((bar["role"], bar["aria-valuemin"], bar["aria-valuemax"]), ("progressbar", "0", "100"))
+        self.assertTrue(bar["aria-label"])
+
+    def test_text_contrast(self):
+        """WCAG AA：4.5。面板是半透明的，底下是白色地圖時最難讀"""
+        var = dict(re.findall(r"--(\w+):(#[0-9a-f]+)", self.html))
+
+        def rgb(h):
+            return [int(h[i:i + 2], 16) for i in (1, 3, 5)]
+
+        def lum(c):
+            v = [x / 255 for x in c]
+            v = [x / 12.92 if x <= 0.03928 else ((x + 0.055) / 1.055) ** 2.4 for x in v]
+            return 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2]
+
+        def contrast(a, b):
+            hi, lo = sorted((lum(a), lum(b)), reverse=True)
+            return (hi + 0.05) / (lo + 0.05)
+        alpha = int(var["panel"][7:9], 16) / 255
+        panel = [round(x * alpha + 255 * (1 - alpha)) for x in rgb(var["panel"])]
+        white = [255] * 3
+        for name, fg, bg in (("說明文字", rgb(var["dim"]), panel), ("內文", rgb(var["txt"]), panel), ("連結鈕", rgb(var["link"]), panel),
+                             ("按鈕", white, rgb(var["btn"])), ("失敗的步驟", white, rgb(var["bad"]))):
+            with self.subTest(name):
+                self.assertGreaterEqual(contrast(fg, bg), 4.5)
+
+    def test_motion_can_be_turned_off(self):
+        self.assertIn("prefers-reduced-motion", self.html)
+
+
+class KeyboardTest(PageCase):
+    def test_bookmarks_and_results_are_real_buttons(self):
+        """書籤、最近使用、搜尋結果原本是 span／div：Tab 跳不到、按 Enter 沒反應，只有滑鼠能用"""
+        r = self.page("""
+  document.createElement=t=>{const e=any();e.tag=t;e.setAttribute=(k,v)=>{e[k]=v;};made.push(e);return e;};
+  reply=p=>p==='/api/bookmarks'?{bookmarks:[{name:'家',lat:1,lon:2}],recents:[]}:p.startsWith('/api/search')?{ok:true,results:[{name:'東京',lat:35,lon:139}]}:undefined;
+  made.length=0;await pg.loadBM();const [nm,x]=made.filter(e=>e.tag==='button');out.nm=nm&&nm.textContent;out.x=x&&x['aria-label'];
+  sent.length=0;await nm.onclick();out.toast=els['#toast'].textContent;await x.onclick();out.sent=sent.map(s=>s.p);await tick();
+  els['#q'].value='東京';made.length=0;await pg.doSearch();const b=made.filter(e=>e.tag==='button');out.res=b.length;b[0].onclick();out.p=pg.getPicked();""")
+        self.assertEqual(r["nm"], "📍 家")
+        self.assertIn("刪除", r["x"])
+        self.assertIn("家", r["x"])
+        self.assertEqual(r["sent"], ["/api/set", "/api/bookmarks/del"])
+        self.assertEqual(r["toast"], "已送出：家")
+        self.assertEqual((r["res"], r["p"]), (1, [35, 139]))
+
+    def test_focus_stays_on_the_chip_after_the_list_is_redrawn(self):
+        """按完書籤清單會重畫：焦點原本就跟著舊的那顆不見，用鍵盤的人被丟回頁首"""
+        r = self.page("""
+  let got=[];document.createElement=t=>{const e=any();e.focus=()=>got.push(e.textContent);return e;};
+  reply=p=>p==='/api/bookmarks'?{bookmarks:[{name:'公司',lat:1,lon:2},{name:'家',lat:3,lon:4}],recents:[]}:undefined;
+  document.querySelector('#rc').contains=()=>false;document.querySelector('#bm').contains=()=>true;
+  document.activeElement={tagName:'BUTTON',textContent:'📍 家'};await pg.loadBM();out.a=got.slice();
+  got=[];els['#bm'].contains=()=>false;await pg.loadBM();out.b=got;""")
+        self.assertEqual(r, {"a": ["📍 家"], "b": []})
+
+    def test_speed_buttons_say_which_one_is_on(self):
+        r = self.page("""
+  const bs=['walk','bike','drive'].map(m=>{const e=any();e.dataset={m};e.setAttribute=(k,v)=>{e[k]=v;};return e;});
+  document.querySelectorAll=s=>s==='#speed button'?bs:[];run(document,map0,fetch,()=>0,()=>0,()=>0,()=>'家',any());
+  bs[2].onclick();out.p=bs.map(b=>String(b['aria-pressed']));""")
+        self.assertEqual(r["p"], ["false", "false", "true"])
+
+    def test_unchanged_hint_is_not_written_again(self):
+        """每 4 秒問一次狀態：內容沒變也重寫的話，螢幕報讀會一直重念同一句"""
+        r = self.page("""
+  let text='',n=0;Object.defineProperty(document.querySelector('#hint'),'textContent',{get:()=>text,set:v=>{text=v;n++;}});
+  await pg.refresh();await pg.refresh();await pg.refresh();out.r=[n,text];""")
+        self.assertEqual(r["r"][0], 1)
+        self.assertIn("可以設定位置", r["r"][1])
+
+    def test_progress_is_exposed(self):
+        r = self.page("""
+  let now=null;document.querySelector('#route-prog').setAttribute=(k,v)=>{if(k==='aria-valuenow')now=v;};
+  reply=p=>p==='/api/route'?route:undefined;pg.pick(25.1,121.6,'x');await els['#b-go'].onclick();out.now=now;""")
+        self.assertEqual(r["now"], 0)
 
 
 if __name__ == "__main__":

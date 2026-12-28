@@ -6,8 +6,9 @@
 <title>FakeGPS</title>
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
 <style>
-  :root { --bg:#0f1115; --panel:#171a21cc; --line:#262b36; --txt:#e6e9ef; --dim:#8b93a3;
-          --accent:#4f8cff; --green:#34c759; --red:#ff453a; --orange:#ff9f0a; }
+  :root { --bg:#0f1115; --panel:#171a21cc; --line:#262b36; --txt:#e6e9ef; --dim:#b4bbc8;
+          --accent:#4f8cff; --green:#34c759; --red:#ff453a; --orange:#ff9f0a;
+          --btn:#2f6fe0; --bad:#d02b20; --link:#9dc1ff; }  /* 放文字的底色與連結字：對比都要 4.5 以上（test_r11 會算） */
   * { box-sizing:border-box; }
   body { margin:0; font:14px/1.5 -apple-system,"Segoe UI","PingFang TC",sans-serif; color:var(--txt);
          background:var(--bg); height:100vh; overflow:hidden; }
@@ -22,24 +23,25 @@
   .row { display:flex; gap:8px; } .srow { display:flex; align-items:center; gap:8px; margin:5px 0; font-size:13px; }
   .dot { width:9px; height:9px; border-radius:50%; background:var(--dim); flex:none; }
   .dot.on{background:var(--green);box-shadow:0 0 6px var(--green)} .dot.off{background:var(--red)} .dot.mv{background:var(--orange)}
-  button { font:inherit; border:0; border-radius:9px; padding:9px 12px; background:var(--accent); color:#fff;
+  button { font:inherit; border:0; border-radius:9px; padding:9px 12px; background:var(--btn); color:#fff;
            cursor:pointer; font-weight:600; } button.g{background:#222732;color:var(--txt);border:1px solid var(--line)}
   button:disabled{opacity:.45;cursor:not-allowed} button.w{width:100%} .lbl{color:var(--dim);font-size:12px;margin:10px 0 4px;font-weight:600}
   input{font:inherit;width:100%;padding:9px 11px;border-radius:9px;border:1px solid var(--line);background:#0d0f14;color:var(--txt)}
   input[type=checkbox]{width:auto;vertical-align:middle;margin:0 2px 0 0}
-  .res{padding:8px 10px;border:1px solid var(--line);border-radius:8px;margin-top:6px;cursor:pointer;font-size:12.5px}
-  .res:hover{border-color:var(--accent)} .res small{color:var(--dim)}
+  button.res{display:block;width:100%;text-align:left;font-weight:400;color:var(--txt);background:none;padding:8px 10px;border:1px solid var(--line);border-radius:8px;margin-top:6px;font-size:12.5px;overflow-wrap:anywhere}
+  .res:hover{border-color:var(--accent)} .res span{display:block} .res small{color:var(--dim)}
   .chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
-  .chip{display:inline-flex;align-items:center;gap:5px;padding:5px 9px;background:#1b2330;border:1px solid var(--line);
-        border-radius:99px;font-size:12px;cursor:pointer} .chip:hover{border-color:var(--accent)} .chip .x{color:var(--dim)}
-  button.lnk{padding:0 2px;background:none;color:var(--accent);font-weight:500;text-decoration:underline}
+  .chip{display:inline-flex;align-items:center;max-width:100%;background:#1b2330;border:1px solid var(--line);
+        border-radius:99px;font-size:12px} .chip:hover{border-color:var(--accent)}
+  .chip button{padding:5px 9px;border-radius:99px;background:none;color:inherit;font-size:12px;font-weight:400;text-align:left;min-width:0;overflow-wrap:anywhere} .chip .x{padding-left:4px;color:var(--dim);flex:none}
+  button.lnk{padding:0 2px;background:none;color:var(--link);font-weight:500;text-decoration:underline}
   .seg{display:flex;border:1px solid var(--line);border-radius:9px;overflow:hidden}
   .seg button{flex:1;background:transparent;border-radius:0;border-right:1px solid var(--line);font-weight:500}
-  .seg button:last-child{border-right:0} .seg button.sel{background:var(--accent)}
+  .seg button:last-child{border-right:0} .seg button.sel{background:var(--btn)} .seg button:focus-visible{outline-offset:-3px}
   #toast{position:absolute;bottom:18px;left:50%;transform:translateX(-50%);width:max-content;max-width:min(560px,calc(100% - 24px));overflow-wrap:anywhere;background:#1b2027;border:1px solid var(--line);
          padding:9px 15px;border-radius:10px;opacity:0;transition:.25s;z-index:2000;pointer-events:none}
   .steps{display:flex;gap:6px;margin-top:8px;font-size:11.5px} .steps span{flex:1;text-align:center;padding:4px 0;border-radius:7px;background:#1b2330;color:var(--dim)}
-  .steps span.cur{background:var(--accent);color:#fff;animation:pulse 1s infinite alternate} .steps span.done{color:var(--green)} .steps span.bad{background:var(--red);color:#fff}
+  .steps span.cur{background:var(--btn);color:#fff;animation:pulse 1s infinite alternate} .steps span.done{color:var(--green)} .steps span.bad{background:var(--bad);color:#fff}
   [hidden]{display:none!important}   @keyframes pulse{to{opacity:.55}}
   .err{margin-top:8px;padding:8px 10px;border:1px solid var(--red);border-radius:9px;font-size:12px}
   .err pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:160px;overflow:auto;font-size:11px;color:var(--dim);margin:6px 0 0}
@@ -48,6 +50,8 @@
        padding:10px;background:var(--panel);backdrop-filter:blur(20px);border:1px solid var(--line);border-radius:16px}
   #pad div{display:flex;gap:6px} #pad button{width:42px;height:38px;padding:0} #pad label{font-size:11px;color:var(--dim)}
   #pad input{width:48px;padding:3px 5px;font-size:12px} #dev-sel{width:100%;margin:4px 0;padding:6px;border-radius:8px;background:#0d0f14;color:var(--txt);border:1px solid var(--line)}
+  :focus-visible{outline:2px solid #fff;outline-offset:2px} ::placeholder{color:var(--dim);opacity:.8}
+  @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
   #toast.show{opacity:1} .muted{color:var(--dim);font-size:11.5px;margin-top:6px}
   #t-dev{min-width:0;overflow-wrap:anywhere}
   /* 窄視窗：地圖在上、面板在下，方向鍵放地圖右上（圖層鈕下面），不互相遮住 */
@@ -66,16 +70,16 @@
 
     <div>
       <div class="srow"><span id="d-dev" class="dot"></span><span id="t-dev">偵測中…</span></div>
-      <select id="dev-sel" hidden title="選擇要連線的裝置"></select>
+      <select id="dev-sel" hidden title="選擇要連線的裝置" aria-label="選擇要連線的裝置"></select>
       <div class="srow"><span id="d-tun" class="dot"></span><span id="t-tun">未連線</span></div>
       <div class="srow"><span id="d-sim" class="dot"></span><span id="t-sim">未模擬</span></div>
       <button class="w" id="b-conn" style="margin-top:8px">🔌 連線手機</button>
       <div class="steps" id="steps" hidden><span data-s="detect">① 偵測裝置</span><span data-s="tunnel">② 建立 tunnel</span><span data-s="mount">③ 掛載 DDI</span></div>
-      <div class="muted" id="hint"></div>
-      <div class="err" id="err" hidden><div id="err-msg"></div><details><summary>完整輸出</summary><pre id="err-detail"></pre></details></div>
+      <div class="muted" id="hint" role="status"></div>
+      <div class="err" id="err" role="alert" hidden><div id="err-msg"></div><details><summary>完整輸出</summary><pre id="err-detail"></pre></details></div>
     </div>
 
-    <div class="err" id="bm-warn" hidden></div>
+    <div class="err" id="bm-warn" role="status" hidden></div>
     <div class="sec" id="bm-sec" style="display:none">
       <div class="lbl">⭐ 常用地點</div><div class="chips" id="bm"></div>
     </div>
@@ -84,14 +88,14 @@
     </div>
 
     <div class="sec">
-      <div class="lbl">搜尋地點</div>
+      <label class="lbl" for="q" style="display:block">搜尋地點</label>
       <input id="q" placeholder="Eiffel Tower、東京駅、台北101" autocomplete="off">
       <div id="results"></div>
       <div class="lbl">座標</div>
-      <div class="row"><input id="lat" placeholder="緯度"><input id="lon" placeholder="經度"></div>
+      <div class="row"><input id="lat" placeholder="緯度" aria-label="緯度（也可以整串貼上「緯度, 經度」或地圖網址）" autocomplete="off"><input id="lon" placeholder="經度" aria-label="經度" autocomplete="off"></div>
       <div class="row" style="margin-top:8px">
         <button id="b-set">✅ 設定</button>
-        <button class="g" id="b-star">⭐</button>
+        <button class="g" id="b-star" title="加入書籤" aria-label="加入書籤">⭐</button>
         <button class="g" id="b-clear">清除</button>
       </div>
       <label class="muted" style="display:block;margin-top:6px"><input type="checkbox" id="restore-exit" checked> 關閉程式時恢復真實位置</label>
@@ -99,8 +103,8 @@
 
     <div class="sec">
       <div class="lbl">移動模擬</div>
-      <div class="seg" id="speed">
-        <button data-m="walk" class="sel">步行</button><button data-m="bike">騎車</button><button data-m="drive">開車</button>
+      <div class="seg" id="speed" role="group" aria-label="移動方式">
+        <button data-m="walk" class="sel" aria-pressed="true">步行</button><button data-m="bike" aria-pressed="false">騎車</button><button data-m="drive" aria-pressed="false">開車</button>
       </div>
       <div class="muted" id="route-info">起點：<b id="s-start">最近設定的位置</b> <button class="lnk" id="b-start-x" hidden>改回最近設定的位置</button> → 終點：<b id="s-end">選一個點</b></div>
       <div class="row" style="margin-top:8px">
@@ -108,15 +112,15 @@
         <button id="b-go">▶ 開始移動</button>
         <button class="g" id="b-stop" hidden>■ 停止</button>
       </div>
-      <div id="route-run" hidden><div class="muted" id="route-meta"></div><div class="bar"><i id="route-bar"></i></div></div>
+      <div id="route-run" hidden><div class="muted" id="route-meta"></div><div class="bar" id="route-prog" role="progressbar" aria-label="路線進度" aria-valuemin="0" aria-valuemax="100"><i id="route-bar"></i></div></div>
     </div>
   </div>
 </div>
-<div id="toast"></div>
-<div id="pad" title="微調位置（也可用方向鍵）">
-  <button class="g" data-d="1,0">▲</button>
-  <div><button class="g" data-d="0,-1">◀</button><button class="g" data-d="0,0" title="置中">◎</button><button class="g" data-d="0,1">▶</button></div>
-  <button class="g" data-d="-1,0">▼</button>
+<div id="toast" role="status"></div>
+<div id="pad" role="group" aria-label="微調位置" title="微調位置（也可用方向鍵）">
+  <button class="g" data-d="1,0" aria-label="往北">▲</button>
+  <div><button class="g" data-d="0,-1" aria-label="往西">◀</button><button class="g" data-d="0,0" title="置中" aria-label="地圖置中">◎</button><button class="g" data-d="0,1" aria-label="往東">▶</button></div>
+  <button class="g" data-d="-1,0" aria-label="往南">▼</button>
   <label>步距 <input id="nudge-m" type="number" min="1" max="50" value="4"> m</label>
 </div>
 
@@ -177,19 +181,21 @@ async function refresh(){const run0=run,at=run?run.elapsed():0,op0=routeReq,my=+
   if(!run&&!run0&&op0===routeReq&&simOn&&s.route_duration!=null&&s.route_elapsed<s.route_duration)startRun(s.route_duration,s.route_elapsed,null,'路線進行中',s.route_truncated);
   const derr=!s.device_connected&&s.device_error;  // 偵測指令本身失敗：說原因，也讓使用者能按連線看完整輸出
   $('#b-conn').disabled=connecting||(!s.device_connected&&!derr)||(s.tunnel_up&&!s.tunnel_suspect);  // 剛才送失敗：連線可能已經沒用了，讓使用者能重新連線
-  $('#hint').textContent=lost?`⚠️ 連線中斷了（結束碼 ${lost.code}）：${lost.hint}`:failed?`⚠️ 模擬中斷了（結束碼 ${failed.code}）：${failed.hint}`:derr?'⚠️ '+derr.hint:!s.device_connected?'⚠️ 插上 iPhone、解鎖、信任（Windows 需 Apple 裝置 app）':(s.tunnel_up&&s.tunnel_suspect?'⚠️ 剛才沒有送到手機：再試一次，或按上方重新連線':s.tunnel_up?'✓ 可以設定位置了':'按上方連線（需系統管理員）');
+  const hint=lost?`⚠️ 連線中斷了（結束碼 ${lost.code}）：${lost.hint}`:failed?`⚠️ 模擬中斷了（結束碼 ${failed.code}）：${failed.hint}`:derr?'⚠️ '+derr.hint:!s.device_connected?'⚠️ 插上 iPhone、解鎖、信任（Windows 需 Apple 裝置 app）':(s.tunnel_up&&s.tunnel_suspect?'⚠️ 剛才沒有送到手機：再試一次，或按上方重新連線':s.tunnel_up?'✓ 可以設定位置了':'按上方連線（需系統管理員）');
+  if($('#hint').textContent!==hint)$('#hint').textContent=hint;  // 沒變就不重寫：螢幕報讀會每 4 秒重念一次
   $('#hint').title=lost||failed||derr?((lost||failed||derr).detail||'（無輸出）'):'';
 }
 const NAMELESS=['地圖選點','拖曳'];  // 地圖上點的都叫這個，加上座標才分得出來
 async function loadBM(){let d;try{d=await api('/api/bookmarks');}catch(e){wasDown=true;return;}
   const w=$('#bm-warn'),bad=d&&d.damaged||[];w.textContent=d&&d.ok===false?'⚠️ '+(d.error||'書籤讀取失敗'):bad.length?'⚠️ '+bad.join('、')+' 有讀不懂的內容，原檔已備份在使用者資料夾的 .fakegps 裡（'+bad.map(n=>n+'.corrupt-…').join('、')+'）':'';w.hidden=!w.textContent;
   if(!d||!Array.isArray(d.bookmarks)||!Array.isArray(d.recents))return;const {bookmarks,recents}=d;  // 斷線：保留畫面上的舊書籤，恢復後 refresh 會重讀
-  const mk=(arr,box,sec,del)=>{const b=$(box);if(!arr.length){$(sec).style.display='none';return;}$(sec).style.display='';b.innerHTML='';
-    arr.forEach(it=>{const e=document.createElement('span');e.className='chip';const t=document.createElement('span');t.textContent='📍 '+(it.name?it.name+(NAMELESS.includes(it.name)?' '+it.lat.toFixed(4)+','+it.lon.toFixed(4):''):it.lat.toFixed(3)+','+it.lon.toFixed(3));e.append(t);
-      if(del){const x=document.createElement('span');x.className='x';x.textContent='✕';e.append(x);}
-      e.querySelector('span').onclick=async()=>{pick(it.lat,it.lon,it.name);newOp();const r=await apiOk('/api/set',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({lat:it.lat,lon:it.lon,label:it.name})});if(r.superseded)return;if(r.ok)endRun('已改為固定位置');toast(r.ok?('已送出：'+it.name):('失敗：'+(r.error||'')),r.ok);refresh();loadBM();};
-      if(del)e.querySelector('.x').onclick=async(ev)=>{ev.stopPropagation();const r=await apiOk('/api/bookmarks/del',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:it.name})});if(!r.ok)toast('書籤沒刪掉：'+(r.error||''),false);loadBM();};
-      b.appendChild(e);});};
+  const mk=(arr,box,sec,del)=>{const b=$(box),btns=[],at=b.contains(document.activeElement)&&document.activeElement.textContent;if(!arr.length){$(sec).style.display='none';return;}$(sec).style.display='';b.innerHTML='';
+    arr.forEach(it=>{const e=document.createElement('span');e.className='chip';const t=document.createElement('button');t.className='nm';btns.push(t);const nm=it.name?it.name+(NAMELESS.includes(it.name)?' '+it.lat.toFixed(4)+','+it.lon.toFixed(4):''):it.lat.toFixed(3)+','+it.lon.toFixed(3);t.textContent='📍 '+nm;e.append(t);
+      t.onclick=async()=>{pick(it.lat,it.lon,it.name);newOp();const r=await apiOk('/api/set',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({lat:it.lat,lon:it.lon,label:it.name})});if(r.superseded)return;if(r.ok)endRun('已改為固定位置');toast(r.ok?('已送出：'+nm):('失敗：'+(r.error||'')),r.ok);refresh();loadBM();};
+      if(del){const x=document.createElement('button');x.className='x';x.textContent='✕';x.setAttribute('aria-label','刪除書籤：'+it.name);e.append(x);
+        x.onclick=async()=>{const r=await apiOk('/api/bookmarks/del',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:it.name})});if(!r.ok)toast('書籤沒刪掉：'+(r.error||''),false);loadBM();};}
+      b.appendChild(e);});
+    if(at)btns.find(x=>x.textContent===at)?.focus();};  // 重畫後焦點留在同一個書籤上，用鍵盤的人不會被丟回頁首
   mk(bookmarks,'#bm','#bm-sec',true); mk(recents,'#rc','#rc-sec',false);}
 
 const STEPS=['detect','tunnel','mount'];
@@ -208,7 +214,7 @@ async function doSearch(){const q=$('#q').value.trim();const my=++lastReq,c=pars
   if(!c||!inRange(c))note('搜尋中…');
   const r=c&&inRange(c)?{results:[{name:c[0].toFixed(6)+', '+c[1].toFixed(6),lat:c[0],lon:c[1]}]}:await apiOk('/api/search?q='+encodeURIComponent(q));if(my!==lastReq)return;if(r.ok===false){$('#results').innerHTML='';toast('搜尋失敗：'+r.error,false);return;}
   if(!(r.results||[]).length){note('找不到「'+q+'」：換個寫法，或直接貼座標、地圖網址');return;}
-  $('#results').innerHTML='';r.results.forEach(it=>{const e=document.createElement('div');e.className='res';const n=document.createElement('div');n.textContent=it.name;e.append(n);
+  $('#results').innerHTML='';r.results.forEach(it=>{const e=document.createElement('button');e.className='res';const n=document.createElement('span');n.textContent=it.name;e.append(n);
     if(it.label&&it.label!==it.name){const sm=document.createElement('small');sm.textContent=it.label;e.append(sm);}e.onclick=()=>pick(it.lat,it.lon,it.name);$('#results').appendChild(e);});}
 const searchSoon=()=>{clearTimeout(tmr);tmr=setTimeout(doSearch,350);};
 // 注音／拼音組字中也會觸發 input（內容是「ㄊㄞˊ」）：等選完字（compositionend）再查。選字按的 Enter 也不算
@@ -257,19 +263,19 @@ $('#b-star').onclick=async()=>{const p=typed('請先選一個地點');if(!p)retu
   const old=((await apiOk('/api/bookmarks')).bookmarks||[]).find(b=>b.name===name);
   if(old&&(Math.abs(old.lat-p[0])>1e-6||Math.abs(old.lon-p[1])>1e-6)&&!confirm('已經有叫「'+name+'」的書籤，要換成現在這個位置嗎？（按取消可以改用別的名稱）'))return;
   const r=await apiOk('/api/bookmarks/add',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,lat:p[0],lon:p[1]})});toast(r.ok?('已加書籤：'+name):('書籤沒存成：'+(r.error||'')),r.ok);loadBM();};
-document.querySelectorAll('#speed button').forEach(b=>b.onclick=()=>{speed=b.dataset.m;document.querySelectorAll('#speed button').forEach(x=>x.classList.toggle('sel',x===b));});
+document.querySelectorAll('#speed button').forEach(b=>b.onclick=()=>{speed=b.dataset.m;document.querySelectorAll('#speed button').forEach(x=>{x.classList.toggle('sel',x===b);x.setAttribute('aria-pressed',x===b);});});
 $('#b-start').onclick=()=>{if(!typed('先在地圖選一個點'))return;routeStart=picked.slice();if(startMarker)startMarker.setLatLng(routeStart);else startMarker=L.marker(routeStart,{opacity:.7}).addTo(map);$('#s-start').textContent=pickedLabel||'選取點';$('#b-start-x').hidden=false;toast('起點已設');};
 $('#b-start-x').onclick=()=>{routeStart=null;if(startMarker)startMarker.remove();startMarker=null;$('#b-start-x').hidden=true;$('#s-start').textContent=lastPos?LAST_POS:NO_POS;toast('起點改回最近設定的位置');};
 const fmtDur=t=>t<60?t+' 秒':t<3600?Math.round(t/60)+' 分':(t/3600).toFixed(1)+' 小時';
 const MODE={walk:'步行',bike:'騎車',drive:'開車'};
 const ARRIVED='已抵達終點',CUT='已走完能模擬的路段，停在半路（還沒到終點）';  // 路線超過點數上限會被截短
-function endRun(msg){if(!run)return;clearInterval(run.tick);run=null;$('#b-stop').hidden=true;$('#route-meta').textContent+=' · '+msg;if(msg===ARRIVED||msg===CUT)$('#route-bar').style.width='100%';}  // 中途停下：進度條留在停下的地方
+function endRun(msg){if(!run)return;clearInterval(run.tick);run=null;$('#b-stop').hidden=true;$('#route-meta').textContent+=' · '+msg;if(msg===ARRIVED||msg===CUT){$('#route-bar').style.width='100%';$('#route-prog').setAttribute('aria-valuenow',100);}}  // 中途停下：進度條留在停下的地方
 // path 是空的＝接手別處開始的路線：只知道進度，畫不出路線
 function startRun(dur,from,path,info,cut){if(run)clearInterval(run.tick);if(routeLine)routeLine.remove();if(mover)mover.remove();routeLine=mover=null;
   if(path){let o=0;path=path.map((p,i)=>{const d=i?p[1]-path[i-1][1]:0;o+=d>180?-360:d<-180?360:0;return [p[0],p[1]+o];});  // 跨換日線：經度接著往下畫，不然線會橫越整張地圖
     routeLine=L.polyline(path,{color:'#ff9f0a',weight:4,opacity:.85}).addTo(map);map.fitBounds(routeLine.getBounds(),{padding:[40,40]});
     mover=L.circleMarker(path[0],{radius:7,color:'#fff',weight:2,fillColor:'#ff9f0a',fillOpacity:1}).addTo(map);}
-  let t0=Date.now()-from*1000;const last=path?Math.min(dur,path.length-1):dur,show=e=>{$('#route-bar').style.width=(dur?e/dur*100:100)+'%';};
+  let t0=Date.now()-from*1000;const last=path?Math.min(dur,path.length-1):dur,show=e=>{const pc=dur?e/dur*100:100;$('#route-bar').style.width=pc+'%';$('#route-prog').setAttribute('aria-valuenow',Math.round(pc));};
   run={dur,srv:from,goal:cut?CUT:ARRIVED,sync:e=>{t0=Date.now()-e*1000;},elapsed:()=>Math.max(0,Math.round((Date.now()-t0)/1000)),tick:setInterval(()=>{if(run.down)return;const e=Math.max(0,Math.min(run.elapsed(),last));
     if(path)mover.setLatLng(path[e]);show(e);$('#route-meta').textContent=info+' · '+fmtDur(e)+' / '+fmtDur(dur);
     if(e>=dur)endRun(run.goal);},1000)};
