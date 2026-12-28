@@ -270,5 +270,82 @@ class ConnectCrashTest(StateTest):
         self.assertFalse(app._tunnel_lock.locked())
 
 
+# 另開一頁，留住各元素用 addEventListener 掛的函式（on['#q'].input）和 setTimeout 排的工作（timers）
+PAGE2 = """
+  const on={},timers=[];const spy=s=>{const e=document.querySelector(s);e.addEventListener=(t,f)=>{(on[s]??={})[t]=f;};return e;};['#q','#lat','#lon'].forEach(spy);
+  const p2=run(document,map0,fetch,()=>0,(f,ms)=>{timers.push({f,ms});return timers.length;},()=>0,()=>'家',any());await tick();
+  const flush=async()=>{for(const t of timers.splice(0))t.f();await tick();};
+"""
+
+
+class ChineseInputTest(PageCase):
+    def test_search_waits_until_the_word_is_finished(self):
+        """注音／拼音選字前也會觸發 input：原本把「ㄊㄞˊㄅㄟˇ」這種組字中的內容送去查地名"""
+        r = self.page(PAGE2 + """
+  const asked=[];reply=p=>{if(p.startsWith('/api/search')){asked.push(decodeURIComponent(p.split('q=')[1]));return {ok:true,results:[]};}};
+  els['#q'].value='ㄊㄞˊㄅㄟˇ';on['#q'].input({isComposing:true});await flush();out.mid=asked.slice();
+  els['#q'].value='台北';on['#q'].compositionend?.({});await flush();out.done=asked.slice();
+  els['#q'].value='台北1';on['#q'].input({isComposing:false});await flush();out.plain=asked.slice();""")
+        self.assertEqual(r, {"mid": [], "done": ["台北"], "plain": ["台北", "台北1"]})
+
+    def test_enter_searches_at_once_but_not_while_choosing_characters(self):
+        r = self.page(PAGE2 + """
+  const asked=[];reply=p=>{if(p.startsWith('/api/search'))asked.push(p);};els['#q'].value='東京駅';
+  const key=on['#q'].keydown||(()=>{});out.n=[];
+  for(const e of [{key:'Enter',isComposing:true},{key:'Enter',keyCode:229},{key:'a'},{key:'Enter'}]){key({preventDefault(){},...e});await tick();out.n.push(asked.length);}""")
+        self.assertEqual(r["n"], [0, 0, 0, 1])
+
+    def test_enter_in_a_coordinate_box_sets_the_location(self):
+        r = self.page(PAGE2 + """
+  const key=on['#lon']?.keydown||(()=>{});els['#lat'].value='25.5';els['#lon'].value='121.5';sent.length=0;out.r=[];
+  for(const e of [{key:'5'},{key:'Enter',isComposing:true},{key:'Enter'}]){key({preventDefault(){},...e});await tick();out.r.push(sent.filter(x=>x.p==='/api/set').length);}""")
+        self.assertEqual(r["r"], [0, 0, 1])
+
+
+class MapLinkTest(PageCase):
+    GOOD = [
+        ("https://maps.apple.com/place?address=Taipei&coordinate=25.0338,121.5645&name=101", 25.0338, 121.5645),
+        ("https://maps.apple.com/?ll=25.0338,121.5645&q=101", 25.0338, 121.5645),
+        ("https://www.openstreetmap.org/?mlat=-33.8568&mlon=151.2153#map=17/1/2", -33.8568, 151.2153),
+        ("https://www.openstreetmap.org/#map=17/25.0338/121.5645", 25.0338, 121.5645),
+        ("geo:25.0338,121.5645?z=15", 25.0338, 121.5645),
+        ("geo:0,0?q=25.0338,121.5645(101)", 25.0338, 121.5645),
+        ("GEO:-33.8568,151.2153", -33.8568, 151.2153),
+        ("台北101 https://www.google.com/maps/@25.0338,121.5645,15z", 25.0338, 121.5645),
+    ]
+
+    def test_links_shared_from_other_maps(self):
+        r = self.page("""
+  document.querySelector('#lat');document.querySelector('#lon');
+  for(const a of %s){sent.length=0;els['#lat'].value=a;els['#lon'].value='';await els['#b-set'].onclick();await tick();
+    const s=sent.find(x=>x.p==='/api/set');(out.r??=[]).push(s?[s.body.lat,s.body.lon]:null);}""" % json.dumps([g[0] for g in self.GOOD]))["r"]
+        for (url, lat, lon), got in zip(self.GOOD, r):
+            with self.subTest(url):
+                self.assertEqual(got, [lat, lon])
+
+    def test_link_without_coordinates_is_explained_and_not_sent_anywhere(self):
+        """手機分享出來的是短網址，裡面沒有座標：原本整串網址拿去當地名查，什麼都沒出現、也沒說為什麼"""
+        r = self.page("""
+  const asked=[];document.querySelector('#toast');document.querySelector('#lat');document.querySelector('#lon');reply=p=>{asked.push(p);};out.r=[];
+  for(const u of ['https://maps.app.goo.gl/AbCd123','台北101 https://maps.app.goo.gl/AbCd123','geo:0,0?q=Taipei','https://www.google.com/maps/dir/A/B/@25.03,121.56,15z']){
+    asked.length=0;els['#q'].value=u;els['#toast'].textContent='';await pg.doSearch();const a=els['#toast'].textContent;
+    els['#lat'].value=u;els['#lon'].value='';els['#toast'].textContent='';await els['#b-set'].onclick();out.r.push([asked.slice(),a.includes('短網址'),els['#toast'].textContent.includes('短網址')]);}""")
+        self.assertEqual(r["r"], [[[], True, True]] * 4)
+
+
+class SearchMessageTest(PageCase):
+    def test_says_searching_and_nothing_found(self):
+        """服務慢或查不到時，搜尋框下面原本一片空白，分不出是還在查、沒結果還是壞了"""
+        r = self.page("""
+  const box=document.querySelector('#results');let shown='';box.replaceChildren=(...n)=>{shown=n.map(e=>e.textContent).join('|');};
+  Object.defineProperty(box,'innerHTML',{set(v){if(!v)shown='';},get:()=>shown});
+  els['#q'].value='沒有這個地方';reply=p=>p.startsWith('/api/search')?'wait':undefined;
+  const s=pg.doSearch();await tick();out.busy=shown;pend[0].res({ok:true,results:[]});await s;out.none=shown;
+  els['#q'].value='x';await pg.doSearch();out.cleared=shown;""")
+        self.assertIn("搜尋中", r["busy"])
+        self.assertIn("沒有這個地方", r["none"])
+        self.assertEqual(r["cleared"], "")
+
+
 if __name__ == "__main__":
     unittest.main()
