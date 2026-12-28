@@ -347,5 +347,76 @@ class SearchMessageTest(PageCase):
         self.assertEqual(r["cleared"], "")
 
 
+class ButtonFeedbackTest(PageCase):
+    """查路線最久 30 秒、清除最久 15 秒、設定要 1 秒以上：按下去畫面完全沒反應，不知道有沒有按到"""
+
+    def test_buttons_say_they_are_working(self):
+        r = self.page("""
+  pg.pick(25,121.5,'家');const txt=b=>String(els[b].textContent);out.r=[];
+  for(const [b,p] of [['#b-go','/api/route'],['#b-clear','/api/clear'],['#b-set','/api/set']]){
+    pend.length=0;reply=q=>q===p?'wait':undefined;const c=els[b].onclick();await tick();const busy=txt(b);
+    pend[0].res(p==='/api/route'?route:{ok:true});await c;await tick();out.r.push([busy,txt(b)]);}""")
+        self.assertEqual(r["r"], [["查路線中…", "▶ 開始移動"], ["清除中…", "清除"], ["送出中…", "✅ 設定"]])
+
+    def test_label_goes_back_when_another_button_takes_over(self):
+        """查路線查到一半改按清除：「查路線中…」要馬上收掉；較舊的回應晚到也不能動到新的狀態"""
+        r = self.page("""
+  pg.pick(25,121.5,'家');const txt=b=>String(els[b].textContent);reply=q=>['/api/route','/api/clear'].includes(q)?'wait':undefined;
+  const a=els['#b-go'].onclick();await tick();const b=els['#b-clear'].onclick();await tick();out.now=[txt('#b-go'),txt('#b-clear')];
+  pend[0].res({ok:false,superseded:true,error:'x'});await a;await tick();out.late=[txt('#b-go'),txt('#b-clear')];
+  pend[1].res({ok:true});await b;await tick();out.end=[txt('#b-go'),txt('#b-clear')];
+  reply=q=>q==='/api/route'?new Error('down'):undefined;await els['#b-go'].onclick();out.down=txt('#b-go');""")
+        self.assertEqual(r, {"now": ["▶ 開始移動", "清除中…"], "late": ["▶ 開始移動", "清除中…"], "end": ["▶ 開始移動", "清除"], "down": "▶ 開始移動"})
+
+    def test_replaced_clear_is_not_shown_as_a_failure(self):
+        """按了清除馬上又設定新位置（或連按兩次清除）：原本跳紅色「清除結果已過時」，其實照使用者最後按的在做"""
+        r = self.page("""
+  document.querySelector('#toast').textContent='';reply=p=>p==='/api/clear'?{ok:false,superseded:true,error:'清除結果已過時'}:undefined;
+  await els['#b-clear'].onclick();out.toast=els['#toast'].textContent;""")
+        self.assertEqual(r["toast"], "")
+
+
+class MessageTest(PageCase):
+    def test_long_messages_stay_long_enough_to_read(self):
+        """原本不管多長一律 2.6 秒：「請到設定 → 隱私權與安全性 → …」這種 60 字的錯誤還沒看完就消失"""
+        r = self.page(PAGE2 + """
+  p2.pick(25,121.5,'家');const say=async m=>{reply=p=>p==='/api/set'?{ok:false,error:m}:undefined;timers.length=0;await els['#b-set'].onclick();return timers.at(-1).ms;};
+  out.short=await say('x');out.long=await say('字'.repeat(60));out.huge=await say('字'.repeat(900));""")
+        self.assertGreaterEqual(r["short"], 2600)
+        self.assertGreaterEqual(r["long"], 7000)
+        self.assertLessEqual(r["huge"], 15000)
+
+    def test_route_messages_use_the_words_on_the_buttons(self):
+        """原本顯示「已送出路線（walk）」"""
+        r = self.page("""
+  pg.pick(25.1,121.6,'終點');out.r=[];
+  for(const x of [{},{fallback:'straight'}]){reply=p=>p==='/api/route'?{...route,...x}:undefined;await els['#b-go'].onclick();out.r.push(els['#toast'].textContent);}""")
+        for m in r["r"]:
+            self.assertIn("步行", m)
+            self.assertNotIn("walk", m)
+        self.assertIn("沒有路", r["r"][1])  # 離島之間本來就沒有路，不一定是服務連不上
+
+
+class SameNameChipTest(PageCase):
+    def test_points_picked_on_the_map_can_be_told_apart(self):
+        """在地圖上點的位置都叫「地圖選點」：最近使用一整排長得一模一樣"""
+        r = self.page("""
+  reply=p=>p==='/api/bookmarks'?{bookmarks:[],recents:[{name:'地圖選點',lat:25.03381,lon:121.56452},{name:'拖曳',lat:-1,lon:2},{name:'家',lat:3,lon:4},{name:'',lat:5,lon:6}]}:undefined;
+  made.length=0;await pg.loadBM();out.t=made.map(e=>String(e.textContent)).filter(t=>t.includes('📍'));""")
+        self.assertEqual(r["t"], ["📍 地圖選點 25.0338,121.5645", "📍 拖曳 -1.0000,2.0000", "📍 家", "📍 5.000,6.000"])
+
+
+class RouteStartTest(PageCase):
+    def test_start_point_can_go_back_to_the_current_position(self):
+        """「設為起點」按過一次就改不回來：之後每條路線都從那個舊起點出發，手機先瞬移回去，只能重新整理網頁"""
+        r = self.page("""
+  const go=async()=>{sent.length=0;await els['#b-go'].onclick();const b=sent.find(x=>x.p==='/api/route').body;return [b.slat,b.slon];};
+  reply=p=>p==='/api/route'?route:p==='/api/status'?{...ST,last:{lat:1,lon:2}}:undefined;
+  pg.pick(25,121.5,'A');await els['#b-start'].onclick();out.shown=els['#b-start-x'].hidden;
+  pg.pick(25.1,121.6,'B');out.fixed=await go();
+  await els['#b-start-x'].onclick();await tick();out.hidden=els['#b-start-x'].hidden;out.text=els['#s-start'].textContent;out.back=await go();""")
+        self.assertEqual(r, {"shown": False, "fixed": [25, 121.5], "hidden": True, "text": "最近設定的位置", "back": [None, None]})
+
+
 if __name__ == "__main__":
     unittest.main()
