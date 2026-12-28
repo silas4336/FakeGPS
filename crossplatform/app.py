@@ -17,6 +17,7 @@ import platform
 import queue
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import sys
@@ -70,6 +71,9 @@ NAME_MAX = 80
 # pymobiledevice3 子程序各自用隱藏的主控台：共用 FakeGPS 視窗的話，按 X 關視窗時 tunnel 會跟著先死，
 # 「關閉程式時恢復真實位置」就送不出去；只設 CREATE_NEW_PROCESS_GROUP 擋得住 Ctrl+C、擋不住關視窗
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+# macOS／Linux 的同一件事：在終端機按 Ctrl+C、關掉終端機視窗時，訊號會送給同一組的所有程序，
+# tunnel 比主程式先死，位置就恢復不了。各自開一個 session，只有主程式收得到，由 shutdown() 照順序收
+OWN_SESSION = not IS_WIN
 
 
 # ───────── shell & process tree ─────────
@@ -245,7 +249,8 @@ def run(args, timeout=90, on_start=None):
     proc = None
     try:
         proc = subprocess.Popen(pmd3(*args), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                text=True, encoding="utf-8", errors="replace", env=child_env(), creationflags=NO_WINDOW)
+                                text=True, encoding="utf-8", errors="replace", env=child_env(), creationflags=NO_WINDOW,
+                                start_new_session=OWN_SESSION)
         _attach_job(proc)
         if on_start:
             on_start(proc)
@@ -714,7 +719,8 @@ def _start_tunnel():
             # 「關閉時恢復真實位置」就送不出去，手機一直停在假位置（12/10 r6 實測）
             proc = subprocess.Popen(pmd3(*cmd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                     encoding="utf-8", errors="replace", env=child_env(),
-                                    creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | NO_WINDOW)
+                                    creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | NO_WINDOW,
+                                    start_new_session=OWN_SESSION)
             _attach_job(proc)
             with _closing_lock:
                 if _is_aborted(sgen):
@@ -808,7 +814,8 @@ def _spawn_sim(cmd):
     try:
         # 自己的 stdin，一直開著不寫：pymobiledevice3 送完位置後等「按 Enter 結束」。原本共用主控台的 stdin，
         # 使用者在 FakeGPS 視窗按一下 Enter（或 stdin 是空的）模擬就默默結束，手機回到真實位置
-        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=err, env=child_env(), creationflags=NO_WINDOW)
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=err, env=child_env(), creationflags=NO_WINDOW,
+                                start_new_session=OWN_SESSION)
     except BaseException:
         err.close()
         raise
@@ -1475,6 +1482,19 @@ def _on_console_close(srv, done):
     return fn
 
 
+def _on_terminal_close():
+    """macOS／Linux 關掉終端機視窗（SIGHUP）、系統關機或 kill（SIGTERM）：原本程序直接結束，位置沒恢復、tunnel 留在背景。
+    改成跟 Ctrl+C 一樣走 main 的 finally。shell 和系統可能各送一次：第一次之後就忽略，不然會打斷正在恢復的位置"""
+    sigs = [s for s in (signal.SIGTERM, signal.SIGHUP) if signal.getsignal(s) != signal.SIG_IGN]  # nohup 開的照樣留著跑
+
+    def handler(num, frame):
+        for s in sigs:
+            signal.signal(s, signal.SIG_IGN)
+        raise KeyboardInterrupt
+    for s in sigs:
+        signal.signal(s, handler)
+
+
 def main():
     try:
         srv = Server(("127.0.0.1", PORT), H)
@@ -1484,6 +1504,8 @@ def main():
         return 1
     done = threading.Event()
     keep = _on_console_close(srv, done) if IS_WIN else None
+    if not IS_WIN:
+        _on_terminal_close()
     url = f"http://127.0.0.1:{PORT}/"
     print(f"FakeGPS 伺服器: {url}  (OS: {platform.system()})")
     try:

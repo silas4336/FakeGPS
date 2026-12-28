@@ -7,6 +7,7 @@ import os
 import re
 import select
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -287,6 +288,87 @@ class HangUpTest(StateTest):
                 except Exception:
                     srv.handle_error(None, ("127.0.0.1", 1))
             self.assertEqual(err.getvalue() == "", quiet)
+
+
+# 在自己的終端機裡跑 main()，連線、設位置，好了就寫下 tunnel 的 pid（macOS／Linux 版；Windows 版在 test_r6、test_r10）
+TERMINAL_CHILD = """
+import fcntl, sys, termios, threading
+sys.path.insert(0, sys.argv[1])
+fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+import app
+app.PORT, app.webbrowser.open = 0, lambda u: None
+def go():
+    app.start_tunnel(); app.set_location(25.0, 121.5)
+    app._write_text_atomic(sys.argv[2], str(app._tunnel["proc"].pid))
+clear = app._clear_location
+def slow_clear(*a):  # 等一下再清除：跟真的一樣，這時候 tunnel 還要活著才送得到手機
+    p = app._tunnel["proc"]
+    app.time.sleep(0.5)
+    app._write_text_atomic(sys.argv[2] + ".alive", str(p.poll() is None))
+    return clear(*a)
+app._clear_location = slow_clear
+threading.Thread(target=go, daemon=True).start()
+app.main()
+"""
+
+
+@unittest.skipIf(sys.platform == "win32", "macOS／Linux 終端機的關閉行為")
+class TerminalCloseTest(StateTest):
+    """在終端機按 Ctrl+C 會送給同一組的所有程序：tunnel 比主程式先死，「關閉程式時恢復真實位置」送不出去，手機停在假位置。
+    關掉終端機視窗（SIGHUP）、系統關機或 kill（SIGTERM）則是主程式直接結束，什麼都沒收"""
+
+    def close_with(self, how):
+        import pty
+        master, slave = pty.openpty()
+        ready = self.tmp / "tunnel.pid"
+        p = subprocess.Popen([sys.executable, "-c", TERMINAL_CHILD, str(Path(app.__file__).parent), str(ready)],
+                             stdin=slave, stdout=slave, stderr=slave, start_new_session=True,
+                             env={**os.environ, "HOME": str(self.tmp)})
+        os.close(slave)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        deadline = time.monotonic() + 20
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        tunnel = int(ready.read_text())
+        if how == "ctrl-c":
+            os.write(master, b"\x03")
+        elif how == "close":
+            os.close(master)
+        else:
+            p.terminate()
+        p.wait(20)
+        if how != "close":
+            os.close(master)
+        try:
+            os.kill(tunnel, signal.SIGKILL)
+            left = True
+        except ProcessLookupError:
+            left = False
+        alive = ready.with_name(ready.name + ".alive")
+        return self.calls()[-1][:4], alive.exists() and alive.read_text(), left
+
+    def test_real_location_is_restored(self):
+        for how in ("ctrl-c", "close", "kill"):
+            with self.subTest(how):
+                for n in ("tunnel.pid", "tunnel.pid.alive"):
+                    (self.tmp / n).unlink(missing_ok=True)
+                last, alive, left = self.close_with(how)
+                self.assertEqual(alive, "True", "清除的時候 tunnel 已經不在了")
+                self.assertEqual(last, ["developer", "dvt", "simulate-location", "clear"])
+                self.assertFalse(left, "tunnel 還留在背景")
+
+
+    def test_nohup_is_respected(self):
+        """用 nohup 開的（SIGHUP 本來就忽略）是要讓它在關掉終端機後繼續跑"""
+        for s in (signal.SIGHUP, signal.SIGTERM):
+            self.addCleanup(signal.signal, s, signal.getsignal(s))
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        app._on_terminal_close()
+        self.assertEqual(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+        with self.assertRaises(KeyboardInterrupt):
+            signal.raise_signal(signal.SIGTERM)
+        signal.raise_signal(signal.SIGTERM)  # 第二次不再打斷正在恢復的位置
 
 
 class ConnectCrashTest(StateTest):
