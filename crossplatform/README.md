@@ -46,6 +46,10 @@ On macOS you likely want the native app instead — see the main README.
 - **Restore real location on exit** (checkbox under the coordinate box, on by default): when you stop the
   server it clears the simulated location before closing the tunnel, so the phone goes back to real GPS.
   Untick it to keep the simulated location after quitting. Saved in `~/.fakegps/settings.json`.
+  Works for `Ctrl+C`, closing the window / terminal, and `kill` (not `kill -9`).
+- The search and coordinate boxes also take `lat, lon`, degrees-minutes-seconds, and full Google Maps, Apple Maps,
+  OpenStreetMap or `geo:` links. Short links (`maps.app.goo.gl/…`) contain no coordinates: open them in a browser first
+  and copy the long address.
 - iOS **17+** only (modern RemoteXPC tunnel). The backend tries `lockdown start-tunnel` first and
   falls back to `remote start-tunnel -t usb`. On iOS 17.4+ (incl. iOS 18 / 26+) only the
   `lockdown` path works — the old `remote -t usb` path returns *"No tunnel services discovered /
@@ -76,7 +80,7 @@ On macOS you likely want the native app instead — see the main README.
 | `index.html` | Leaflet map UI |
 | `run.bat` / `run.sh` | Elevated launchers |
 | `requirements.txt` | Python deps (pinned `pymobiledevice3`) |
-| `test_app.py` | Unit tests, stdlib only: `cd crossplatform && py -m unittest` |
+| `test_*.py` | Unit tests, stdlib only, no iPhone or network: `cd crossplatform && py -m unittest discover -p "test_*.py"` |
 | `devtools/` | Fake `pymobiledevice3` + `fake_server.py` to run the UI without an iPhone; `py devtools/ui_check.py` runs an offline headless-browser check (needs a locally installed Python playwright, not a dependency) |
 
 Architecture and data flow: [`../docs/architecture.md`](../docs/architecture.md).
