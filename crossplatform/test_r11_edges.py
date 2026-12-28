@@ -10,9 +10,12 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
+import urllib.error
+import urllib.request
 from html.parser import HTMLParser
 from pathlib import Path
 from unittest import mock
@@ -204,6 +207,36 @@ class UserFolderTest(StateTest):
             with mock.patch.object(app, "_spawn_sim", lambda cmd: app._sim.update(proc=FakeProc())):
                 self.assertTrue(app.play_route([(25, 121.5), (25.001, 121.5)], 1.4)["ok"])
             self.assertTrue((d / "route.gpx").exists())
+
+
+class FakeServerTest(unittest.TestCase):
+    def test_trying_the_page_without_a_phone_leaves_the_user_folder_alone(self):
+        """devtools/fake_server.py 說不碰 ~/.fakegps，但設定檔漏了改路徑：勾一下「關閉程式時恢復」就寫進真的設定"""
+        with tempfile.TemporaryDirectory() as home, socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+            s.close()
+            env = {**os.environ, "HOME": home, "USERPROFILE": home, "TMPDIR": home, "TEMP": home, "TMP": home,
+                   "PYTHONIOENCODING": "utf-8", "PYTHONDONTWRITEBYTECODE": "1"}
+            p = subprocess.Popen([sys.executable, str(Path(app.__file__).parent / "devtools" / "fake_server.py"), str(port)],
+                                 env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                base = f"http://127.0.0.1:{port}"
+                for path, body in (("/api/settings", {"restore_on_exit": False}), ("/api/bookmarks/add", {"name": "家", "lat": 1, "lon": 2})):
+                    for _ in range(100):  # 等它開始聽
+                        try:
+                            req = urllib.request.Request(base + path, json.dumps(body).encode(), {"Origin": base})
+                            with urllib.request.urlopen(req, timeout=5) as r:
+                                self.assertTrue(json.load(r)["ok"])
+                            break
+                        except urllib.error.URLError:
+                            time.sleep(0.05)
+                    else:
+                        self.fail("伺服器沒起來")
+            finally:
+                p.terminate()
+                p.wait(10)
+            self.assertFalse((Path(home) / ".fakegps").exists())
 
 
 class HangUpTest(StateTest):
