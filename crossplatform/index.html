@@ -171,9 +171,10 @@ async function refresh(){const run0=run,at=run?run.elapsed():0,op0=routeReq,my=+
       else{run.srv=s.route_elapsed;if(run.srv<at-5||run.srv>run.elapsed()+5)run.sync(run.srv);}}}
   // 重新整理網頁或開第二個分頁：手機還在走路線，這頁卻不知道。照伺服器的進度接手，不然沒有「停止」可按，搖桿還會把路線打斷
   if(!run&&!run0&&op0===routeReq&&simOn&&s.route_duration!=null&&s.route_elapsed<s.route_duration)startRun(s.route_duration,s.route_elapsed,null,'路線進行中',s.route_truncated);
-  $('#b-conn').disabled=connecting||!s.device_connected||(s.tunnel_up&&!s.tunnel_suspect);  // 剛才送失敗：連線可能已經沒用了，讓使用者能重新連線
-  $('#hint').textContent=lost?`⚠️ 連線中斷了（結束碼 ${lost.code}）：${lost.hint}`:failed?`⚠️ 模擬中斷了（結束碼 ${failed.code}）：${failed.hint}`:!s.device_connected?'⚠️ 插上 iPhone、解鎖、信任（Windows 需 Apple 裝置 app）':(s.tunnel_up&&s.tunnel_suspect?'⚠️ 剛才沒有送到手機：再試一次，或按上方重新連線':s.tunnel_up?'✓ 可以設定位置了':'按上方連線（需系統管理員）');
-  $('#hint').title=lost||failed?((lost||failed).detail||'（無輸出）'):'';
+  const derr=!s.device_connected&&s.device_error;  // 偵測指令本身失敗：說原因，也讓使用者能按連線看完整輸出
+  $('#b-conn').disabled=connecting||(!s.device_connected&&!derr)||(s.tunnel_up&&!s.tunnel_suspect);  // 剛才送失敗：連線可能已經沒用了，讓使用者能重新連線
+  $('#hint').textContent=lost?`⚠️ 連線中斷了（結束碼 ${lost.code}）：${lost.hint}`:failed?`⚠️ 模擬中斷了（結束碼 ${failed.code}）：${failed.hint}`:derr?'⚠️ '+derr.hint:!s.device_connected?'⚠️ 插上 iPhone、解鎖、信任（Windows 需 Apple 裝置 app）':(s.tunnel_up&&s.tunnel_suspect?'⚠️ 剛才沒有送到手機：再試一次，或按上方重新連線':s.tunnel_up?'✓ 可以設定位置了':'按上方連線（需系統管理員）');
+  $('#hint').title=lost||failed||derr?((lost||failed||derr).detail||'（無輸出）'):'';
 }
 async function loadBM(){let d;try{d=await api('/api/bookmarks');}catch(e){wasDown=true;return;}
   const w=$('#bm-warn'),bad=d&&d.damaged||[];w.textContent=d&&d.ok===false?'⚠️ '+(d.error||'書籤讀取失敗'):bad.length?'⚠️ '+bad.join('、')+' 有讀不懂的內容，原檔已備份在使用者資料夾的 .fakegps 裡（'+bad.map(n=>n+'.corrupt-…').join('、')+'）':'';w.hidden=!w.textContent;

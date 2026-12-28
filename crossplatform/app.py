@@ -285,9 +285,24 @@ def detect_devices():
         _dev["err"] = "usbmux list 回傳非清單資料"
         return []
     _dev["err"] = None
-    usb = [d for d in devs if isinstance(d, dict) and d.get("ConnectionType") == "USB"] or [d for d in devs if isinstance(d, dict)]
-    return [{"udid": d.get("Identifier"), "name": d.get("DeviceName") or d.get("Identifier"),
-             "version": d.get("ProductVersion")} for d in usb]
+    # 沒有識別碼的項目連不了：`--udid None` 開不起子程序，畫面還會寫「手機：null」
+    devs = [d for d in devs if isinstance(d, dict) and isinstance(d.get("Identifier"), str) and d["Identifier"]]
+    usb = [d for d in devs if d.get("ConnectionType") == "USB"] or devs
+    return [{"udid": d["Identifier"], "name": _text(d.get("DeviceName")) or d["Identifier"],
+             "version": _text(d.get("ProductVersion"))} for d in usb]
+
+
+def _text(v):
+    return v if isinstance(v, str) and v else None
+
+
+def device_error():
+    """偵測指令本身失敗（沒裝 pymobiledevice3、Apple 的 USB 服務沒開…）的原因；正常執行、只是沒接手機時是 None。
+    沒有手機時連線鈕按不下去，不從 status 帶出去的話，畫面永遠只說「插上 iPhone」"""
+    err = _dev["err"]
+    if not err or _dev["list"]:
+        return None
+    return {"hint": hint_for(err, "偵測手機時出錯：" + err.splitlines()[-1].strip()[:200]), "detail": err}
 
 
 DEVICE_TTL = 15  # 秒；status 輪詢最多這麼久才重跑一次 usbmux list
@@ -302,7 +317,7 @@ def device(fresh=False):
     if fresh or ((_dev["at"] is None or time.monotonic() - _dev["at"] > DEVICE_TTL) and not _dev_lock.locked()):
         with _dev_lock:
             if fresh or _dev["at"] is None or time.monotonic() - _dev["at"] > DEVICE_TTL:
-                _dev["err"] = None
+                # err 由 detect_devices 在有結果時才改：先清掉的話，偵測那幾秒其他輪詢會以為沒有錯誤
                 _dev.update(list=detect_devices(), at=time.monotonic())
     devs = _dev["list"]
     return next((d for d in devs if d["udid"] == _dev["udid"]), devs[0] if devs else None)
@@ -580,6 +595,7 @@ _HINTS = [
     (("pairing", "not paired", "trust"), "iPhone 未信任這台電腦：解鎖手機，在跳出的「信任這部電腦？」點信任"),
     (("wintun", "tun device", "tun interface"), "缺少 TUN 驅動：lockdown tunnel 需要 Wintun，請確認已安裝並以系統管理員執行"),
     (("no module named", "modulenotfound"), "找不到 pymobiledevice3：執行 py -m pip install -r crossplatform/requirements.txt"),
+    (("usbmuxd",), "連不到 Apple 的 USB 服務：Windows 請安裝並開啟「Apple 裝置」app（或 iTunes），Linux 請啟動 usbmuxd"),
 ]
 
 
@@ -1032,6 +1048,7 @@ def status():
     return {
         "os": platform.system(),
         "device_connected": bool(dev),
+        "device_error": None if dev else device_error(),
         "device_name": dev["name"] if dev else None,
         "device_udid": dev["udid"] if dev else None,
         "devices": list(_dev["list"]),
