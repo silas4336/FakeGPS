@@ -1,11 +1,18 @@
 """2026-12-28 第十一輪：偵測失敗的原因、沒連線時的路線、使用者目錄、瀏覽器中途斷線、中文輸入法、地圖連結、操作回饋、鍵盤與螢幕報讀。
 只用標準庫、不接手機、不連網；子程序都是假物件。執行：cd crossplatform && py -m unittest test_r11_edges -v"""
+import contextlib
+import io
 import json
+import os
 import select
+import shutil
 import socket
+import subprocess
+import sys
 import threading
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import app
@@ -162,6 +169,105 @@ class ConnectionQueueTest(StateTest):
             c.sendall(req)
         for c in socks:
             self.assertIn(b" 200 ", c.recv(64))
+
+
+class UserFolderTest(StateTest):
+    def child(self, code, home):
+        env = {**os.environ, "HOME": str(home), "USERPROFILE": str(home), "PYTHONIOENCODING": "utf-8", "PYTHONDONTWRITEBYTECODE": "1"}
+        return subprocess.run([sys.executable, "-c", code], cwd=Path(app.__file__).parent, env=env,
+                              capture_output=True, encoding="utf-8", timeout=30)
+
+    def test_importing_does_not_touch_the_user_folder(self):
+        """跑測試只要 import app 就在使用者目錄建了 .fakegps；要存檔時才建就好"""
+        p = self.child("import app; print(app.load_settings(), app.jload(app.BOOKMARKS))", self.tmp)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(list(self.tmp.iterdir()), [])
+
+    def test_state_path_taken_by_a_file_does_not_stop_the_program(self):
+        """.fakegps 是一個檔案（同步軟體、手誤）：原本 import 就 FileExistsError，視窗一閃就關。書籤存不了，但其他功能照用"""
+        (self.tmp / ".fakegps").write_text("")
+        p = self.child("import app; print(app.load_settings()['restore_on_exit'], app.jload(app.BOOKMARKS))", self.tmp)
+        self.assertEqual((p.returncode, p.stdout.strip()), (0, "True []"), p.stderr)
+
+    def test_folder_deleted_while_running(self):
+        """程式開著時把 .fakegps 整個刪掉（想清空紀錄）：原本到重開程式前書籤都存不了，路線也走不了"""
+        d = self.tmp / "gone" / ".fakegps"
+        with mock.patch.multiple(app, BOOKMARKS=d / "bookmarks.json", RECENTS=d / "recents.json", SETTINGS=d / "settings.json",
+                                 ROUTE_GPX=d / "route.gpx"):
+            self.assertTrue(self.post("/api/bookmarks/add", {"name": "家", "lat": 25, "lon": 121.5})["ok"])
+            shutil.rmtree(d)
+            self.assertTrue(self.post("/api/settings", {"restore_on_exit": False})["ok"])
+            shutil.rmtree(d)
+            app._tunnel.update(proc=FakeProc(), host="fd00::1", port="1", mounted=True)
+            with mock.patch.object(app, "_spawn_sim", lambda cmd: app._sim.update(proc=FakeProc())):
+                self.assertTrue(app.play_route([(25, 121.5), (25.001, 121.5)], 1.4)["ok"])
+            self.assertTrue((d / "route.gpx").exists())
+
+
+class HangUpTest(StateTest):
+    """瀏覽器關分頁、重新整理時，還沒回完的請求會斷線：不是程式錯誤，視窗裡原本會印出兩大段 traceback"""
+
+    def run_request(self, h, path, body=None):
+        raw = json.dumps(body).encode() if body is not None else b""
+        h.path, h._local_only, h._body_size = path, lambda: True, lambda: len(raw)
+        h.rfile = mock.Mock(read=lambda n: raw)
+        h.close_connection = False
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            (h.do_GET if body is None else h.do_POST)()
+        self.assertEqual(err.getvalue(), "")
+        self.assertTrue(h.close_connection)
+
+    def test_browser_gone_before_the_answer(self):
+        for exc in (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            for path, body in (("/api/status", None), ("/", None), ("/api/stop", {})):
+                with self.subTest(exc=exc.__name__, path=path), mock.patch.object(app, "status", return_value={}):
+                    h, sent = app.H.__new__(app.H), []
+
+                    def send(code, b, ctype=None):
+                        sent.append(code)
+                        raise exc
+                    h._send = send
+                    self.run_request(h, path, body)
+                    self.assertEqual(sent, [200])  # 不再試著回 500 給已經不在的瀏覽器
+
+    def test_position_already_sent_is_still_remembered(self):
+        """位置送出後瀏覽器才斷線：照樣記進最近使用"""
+        h = app.H.__new__(app.H)
+        h._send = mock.Mock(side_effect=BrokenPipeError)
+        with mock.patch.object(app, "set_location", return_value={"ok": True}):
+            self.run_request(h, "/api/set", {"lat": 1, "lon": 2, "label": "家"})
+        self.assertEqual([x["name"] for x in app.jload(app.RECENTS)], ["家"])
+
+
+    def test_gone_even_before_the_request_line(self):
+        """瀏覽器預先開的連線被重設（Windows 上很常見）：發生在 do_GET 之前，要在伺服器這層擋；其他例外照樣印"""
+        srv = app.Server(("127.0.0.1", 0), app.H)
+        self.addCleanup(srv.server_close)
+        for exc, quiet in ((ConnectionResetError(), True), (BrokenPipeError(), True), (ValueError("bug"), False)):
+            err = io.StringIO()
+            with self.subTest(exc), contextlib.redirect_stderr(err):
+                try:
+                    raise exc
+                except Exception:
+                    srv.handle_error(None, ("127.0.0.1", 1))
+            self.assertEqual(err.getvalue() == "", quiet)
+
+
+class ConnectCrashTest(StateTest):
+    def test_unexpected_error_while_connecting_is_a_normal_failure(self):
+        """開子程序本身失敗（防毒擋下、檔案被刪）：原本回 500，畫面三個步驟全灰、狀態永遠停在「② 建立 tunnel」"""
+        dev = {"udid": "U1", "name": "x", "version": None}
+        with mock.patch.object(app, "detect_devices", return_value=[dev]), \
+                mock.patch.object(app.subprocess, "Popen", side_effect=PermissionError(13, "Access is denied")), \
+                contextlib.redirect_stderr(io.StringIO()):
+            r = app.start_tunnel()
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["step"], "tunnel")
+        self.assertIn("權限不足", r["error"])
+        self.assertIn("PermissionError", r["detail"])
+        self.assertIsNone(app._tunnel["step"])
+        self.assertFalse(app._tunnel_lock.locked())
 
 
 if __name__ == "__main__":

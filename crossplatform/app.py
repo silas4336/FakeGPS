@@ -46,8 +46,7 @@ if getattr(sys, "frozen", False) and len(sys.argv) > 1 and sys.argv[1] == "__pmd
 PORT = 8765
 # frozen onefile 時，打包進去的資源（index.html）會解壓到 sys._MEIPASS
 APP_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
-STATE_DIR = Path.home() / ".fakegps"
-STATE_DIR.mkdir(exist_ok=True)
+STATE_DIR = Path.home() / ".fakegps"  # 存檔時才建（_write_text_atomic）：只是 import（跑測試）不動使用者目錄
 BOOKMARKS = STATE_DIR / "bookmarks.json"
 RECENTS = STATE_DIR / "recents.json"
 ROUTE_GPX = STATE_DIR / "route.gpx"
@@ -670,6 +669,9 @@ def start_tunnel():
         return {"ok": False, "step": _tunnel["step"], "error": "正在連線中，請等這次完成"}
     try:
         return _start_tunnel()
+    except Exception as e:  # noqa: BLE001  開子程序本身失敗（防毒擋下、檔案被刪）：照一般失敗回報，不然畫面的步驟永遠停在半路
+        traceback.print_exc()
+        return _fail(_tunnel["step"] or "detect", "連線時出錯：" + hint_for(str(e), str(e)), traceback.format_exc())
     finally:
         _tunnel_lock.release()
 
@@ -1154,6 +1156,7 @@ def _write_text_atomic(path, text):
     """先寫暫存檔再原子替換（含 Windows PermissionError 重試），避免寫一半當掉或舊程序未釋放檔鎖。"""
     path = Path(path)
     tmp = path.with_name(f"{path.name}.{os.getpid()}-{threading.get_ident()}.tmp")
+    path.parent.mkdir(parents=True, exist_ok=True)  # 第一次存檔，或程式開著時整個資料夾被刪掉
     try:
         tmp.write_text(text, encoding="utf-8")
         for n in range(JSAVE_RETRIES):
@@ -1343,6 +1346,9 @@ class H(BaseHTTPRequestHandler):
                 except Exception as e:  # noqa: BLE001
                     return self._send(200, {"ok": False, "results": [], "error": f"搜尋服務失敗：{e}"})
             return self._send(404, {"error": "not found"})
+        except ConnectionError:  # 瀏覽器關分頁、重新整理：不是程式錯誤，也沒有人可以回了
+            self.close_connection = True
+            return None
         except Exception:  # noqa: BLE001
             traceback.print_exc()
             return self._send(500, {"ok": False, "error": "internal server error"})
@@ -1428,6 +1434,9 @@ class H(BaseHTTPRequestHandler):
         except TimeoutError as e:
             self.close_connection = True  # body 沒讀完，不能沿用這條連線
             return self._send(408, {"ok": False, "error": str(e)})
+        except ConnectionError:  # 同 do_GET；動作（設定位置、停止…）已經做完，只是回應送不出去
+            self.close_connection = True
+            return None
         except Exception as e:  # noqa: BLE001
             traceback.print_exc()
             return self._send(500, {"ok": False, "error": str(e)})
@@ -1439,6 +1448,11 @@ class Server(ThreadingHTTPServer):
     # 畫面一下已連線一下未連線。Windows 不設也能在關掉後馬上重開；其他系統要設（TIME_WAIT）
     allow_reuse_address = not IS_WIN
     request_queue_size = 128  # 標準庫預設 5：幾個分頁同時重新整理就可能排不進去，連線被重設
+
+    def handle_error(self, request, client_address):
+        """瀏覽器開了連線又重設（關分頁、預先連線）不是程式錯誤，不在視窗裡印 traceback；其他例外照舊印出來"""
+        if not isinstance(sys.exc_info()[1], ConnectionError):
+            super().handle_error(request, client_address)
 
 
 def _on_console_close(srv, done):
