@@ -1438,6 +1438,7 @@ class Server(ThreadingHTTPServer):
     # Windows 的 SO_REUSEADDR 允許兩個程式同時聽同一個 port：FakeGPS 開兩次都會「成功」，請求隨機落到其中一個，
     # 畫面一下已連線一下未連線。Windows 不設也能在關掉後馬上重開；其他系統要設（TIME_WAIT）
     allow_reuse_address = not IS_WIN
+    request_queue_size = 128  # 標準庫預設 5：幾個分頁同時重新整理就可能排不進去，連線被重設
 
 
 def _on_console_close(srv, done):

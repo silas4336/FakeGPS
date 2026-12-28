@@ -1,6 +1,9 @@
 """2026-12-28 第十一輪：偵測失敗的原因、沒連線時的路線、使用者目錄、瀏覽器中途斷線、中文輸入法、地圖連結、操作回饋、鍵盤與螢幕報讀。
 只用標準庫、不接手機、不連網；子程序都是假物件。執行：cd crossplatform && py -m unittest test_r11_edges -v"""
 import json
+import select
+import socket
+import threading
 import time
 import unittest
 from unittest import mock
@@ -130,6 +133,35 @@ class RouteRequestTest(StateTest):
         r = self.post("/api/route", {"slat": 25, "slon": 121.5, "elat": 25.00003, "elon": 121.5})
         self.assertTrue(r["ok"], r)
         self.assertEqual(r["path"][-1], (25.00003, 121.5))
+
+
+class ConnectionQueueTest(StateTest):
+    def test_burst_of_connections_is_not_dropped(self):
+        """標準庫預設只排 5 條連線：幾個分頁同時重新整理（每頁一次好幾個請求）時，排不進去的會被重設或卡一秒以上，
+        網頁就閃一下「連不到 FakeGPS 程式」；壓力測試也因此偶發 ConnectionResetError"""
+        srv = app.Server(("127.0.0.1", 0), app.H)
+        self.addCleanup(srv.server_close)
+        socks = []
+        for _ in range(40):  # 還沒開始收連線（等於忙不過來）的時候先擠進來
+            c = socket.socket()
+            self.addCleanup(c.close)
+            c.setblocking(False)
+            c.connect_ex(("127.0.0.1", srv.server_port))
+            socks.append(c)
+        _, ready, _ = select.select([], socks, [], 0)
+        deadline = time.monotonic() + 0.5
+        while len(ready) < 40 and time.monotonic() < deadline:
+            time.sleep(0.02)
+            _, ready, _ = select.select([], socks, [], 0)
+        self.assertEqual(len(ready), 40)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        req = f"GET /api/settings HTTP/1.0\r\nHost: 127.0.0.1:{srv.server_port}\r\n\r\n".encode()
+        for c in socks:
+            c.settimeout(5)
+            c.sendall(req)
+        for c in socks:
+            self.assertIn(b" 200 ", c.recv(64))
 
 
 if __name__ == "__main__":

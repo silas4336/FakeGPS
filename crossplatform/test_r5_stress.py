@@ -13,7 +13,6 @@ import types
 import unittest
 import urllib.error
 import urllib.request
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -204,7 +203,7 @@ class ConcurrentHttpTest(unittest.TestCase):
                                          lambda s, e, m: [tuple(s), ((s[0] + e[0]) / 2, (s[1] + e[1]) / 2), tuple(e)])]
         for p in cls.patches:
             p.start()
-        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), app.H)
+        cls.srv = app.Server(("127.0.0.1", 0), app.H)  # 用程式真正的伺服器類別：連線排隊長度也一起測到
         cls.srv.daemon_threads = True
         threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
         cls.base = f"http://127.0.0.1:{cls.srv.server_port}"
@@ -235,7 +234,7 @@ class ConcurrentHttpTest(unittest.TestCase):
             return json.load(resp)
 
     @staticmethod
-    def route_ok_or_superseded(r):
+    def ok_or_superseded(r):
         return r["ok"] is True or (r["ok"] is False and r.get("superseded") is True)
 
     def storm(self, jobs, threads=16):
@@ -286,10 +285,11 @@ class ConcurrentHttpTest(unittest.TestCase):
                 lambda: self.req("/api/bookmarks"),
                 lambda i=i: self.req("/api/bookmarks/add", {"name": f"新{i}", "lat": 25.0, "lon": 121.5}),
                 lambda i=i: self.req("/api/bookmarks/del", {"name": f"舊{i % 20}"}),
-                lambda lat=lat: self.assertTrue(self.req("/api/set", {"lat": lat, "lon": 121.5, "label": "x"})["ok"]),
+                # 設定位置同樣可能在排隊時被別的操作取代（12/26 r10）；原本這裡只收 ok，機器忙的時候偶發失敗
+                lambda lat=lat: self.assertTrue(self.ok_or_superseded(self.req("/api/set", {"lat": lat, "lon": 121.5, "label": "x"}))),
                 # 查路線期間別的執行緒按了停止／設定／另一條路線：這條路線照設計不送出，但必須明講是被取代，
                 # 不能是其他錯誤（12/10 r7：原本只寫 ok，停止剛好落在查路線中間時就偶發失敗）
-                lambda lat=lat: self.assertTrue(self.route_ok_or_superseded(
+                lambda lat=lat: self.assertTrue(self.ok_or_superseded(
                     self.req("/api/route", {"slat": lat, "slon": 121.5, "elat": lat + 0.002, "elon": 121.5, "mode": "walk"}))),
                 lambda: self.assertEqual(self.req("/api/stop", {}), {"ok": True}),
                 lambda: self.req("/api/status"),
