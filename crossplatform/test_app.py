@@ -236,14 +236,13 @@ class MovementWithFakeTest(unittest.TestCase):
     def setUpClass(cls):
         import tempfile
         import threading
-        from http.server import ThreadingHTTPServer
         cls.tmp = Path(tempfile.mkdtemp())
         cls.patches = [mock.patch.object(app, n, cls.tmp / f) for n, f in
                        (("RECENTS", "r.json"), ("BOOKMARKS", "b.json"), ("ROUTE_GPX", "r.gpx"))]
         cls.patches.append(mock.patch.object(app, "route_coords", lambda s, e, m: [tuple(s), tuple(e)]))
         for p in cls.patches:
             p.start()
-        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), app.H)
+        cls.srv = app.Server(("127.0.0.1", 0), app.H)
         threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
 
     @classmethod
@@ -559,11 +558,10 @@ class LocalOnlyHttpTest(unittest.TestCase):
     def setUpClass(cls):
         import tempfile
         import threading
-        from http.server import ThreadingHTTPServer
         cls.tmp = Path(tempfile.mkdtemp())
         cls.patch = mock.patch.object(app, "BOOKMARKS", cls.tmp / "b.json")
         cls.patch.start()
-        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), app.H)
+        cls.srv = app.Server(("127.0.0.1", 0), app.H)
         threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
 
     @classmethod
@@ -923,13 +921,12 @@ class OriginBoundaryHttpTest(unittest.TestCase):
     def setUpClass(cls):
         import tempfile
         import threading
-        from http.server import ThreadingHTTPServer
         cls.tmp = Path(tempfile.mkdtemp())
         cls.patches = [mock.patch.object(app, "BOOKMARKS", cls.tmp / "b.json"),
                        mock.patch.object(app, "RECENTS", cls.tmp / "r.json")]
         for p in cls.patches:
             p.start()
-        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), app.H)
+        cls.srv = app.Server(("127.0.0.1", 0), app.H)
         cls.port = cls.srv.server_address[1]
         threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
 
@@ -1462,13 +1459,12 @@ class R4EdgeTest(unittest.TestCase):
     def setUpClass(cls):
         import tempfile
         import threading
-        from http.server import ThreadingHTTPServer
         cls.tmp = Path(tempfile.mkdtemp())
         cls.patches = [mock.patch.object(app, "BOOKMARKS", cls.tmp / "b.json"),
                        mock.patch.object(app, "RECENTS", cls.tmp / "r.json")]
         for p in cls.patches:
             p.start()
-        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), app.H)
+        cls.srv = app.Server(("127.0.0.1", 0), app.H)
         cls.port = cls.srv.server_port
         threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
 

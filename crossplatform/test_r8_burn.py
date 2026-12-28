@@ -9,7 +9,6 @@ import sys
 import threading
 import time
 import unittest
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -22,7 +21,7 @@ class HttpTest(StateTest):
 
     def setUp(self):
         super().setUp()
-        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), app.H)
+        self.srv = app.Server(("127.0.0.1", 0), app.H)
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         self.addCleanup(self.srv.server_close)
         self.addCleanup(self.srv.shutdown)

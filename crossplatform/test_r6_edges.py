@@ -13,7 +13,6 @@ import threading
 import time
 import unittest
 import xml.etree.ElementTree as ET
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -32,7 +31,7 @@ class HttpEdgeTest(unittest.TestCase):
             p = mock.patch.object(app, name, Path(tmp.name) / name.lower())
             p.start()
             self.addCleanup(p.stop)
-        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), app.H)
+        self.srv = app.Server(("127.0.0.1", 0), app.H)
         self.srv.handle_error = lambda *a: self.crashes.append(a)  # 處理執行緒丟例外＝連線直接斷、沒有回應
         self.crashes = []
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
